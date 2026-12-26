@@ -265,8 +265,7 @@ ends with an error (`launcher`, `own_console` in host.c).
 
 1. Play it by hand in the new window: mouse, F9-F12, voices, a dialogue, save and
    load, a longer session.
-2. Mac port. Known hard parts: no MFC42/MSVCRT there (lift them or replace what
-   is used), Bink and Smacker (32-bit x86 DLLs), DirectDraw/Direct3D, DirectSound.
+2. Mac port: `docs/mac-port.md`. First step: MFC42 lifted, still on Windows.
 
 ## Local toolkit fixes
 

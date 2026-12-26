@@ -36,7 +36,7 @@ Both pictures are from the recompiled game.
 | Checked by script only | loading a save, in both languages |
 | Speed | 16 to 21 frames a second in the first scenes; not yet measured against the original |
 | Picture | scaled to the window, fullscreen, shaders and color |
-| Mac port | not started |
+| Mac port | planned, not started: `docs/mac-port.md` |
 
 Known problem: if another program changes the screen's resolution while the
 game runs, the picture freezes. Close the game and start it again.
@@ -147,6 +147,7 @@ extract/               their unpacked copies (gitignored)
 pcrecomp/              recompiler toolkit and runtime
 tlj-recomp/            this game: tools/, run_lift.py, src/runtime/host.c
 docs/plan.md           findings and status
+docs/mac-port.md       plan for the Mac version
 ```
 
 By hand, from `tlj-recomp\`, with `game` a junction to the game's folder
