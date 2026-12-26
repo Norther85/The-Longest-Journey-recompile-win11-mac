@@ -7,7 +7,7 @@
  *
  * The wide-character locale calls (LCMapStringW, GetStringTypeW, ...) fail
  * with ERROR_CALL_NOT_IMPLEMENTED, as on Windows 95: an MSVC CRT then takes
- * its ANSI paths, which are implemented here for codepage 1252.
+ * its ANSI paths, which are implemented here for codepages 1252 and 1250.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -32,8 +32,12 @@
 /* A thread's handle object: how many ResumeThreads it still waits for
  * (CREATE_SUSPENDED), and once it has ended, its exit code, so a wait on the
  * handle returns. Never freed: CloseHandle can come while it still runs. */
-struct thread_arg { uint32_t start, param, tid; volatile int suspend, done; uint32_t code; };
+struct thread_arg { uint32_t start, param, tid; volatile int suspend, done; uint32_t code; int prio; };
 static __thread struct thread_arg *t_self;
+static int g_main_prio;                              /* of a thread CreateThread did not make */
+/* Lifted code spends more of the host's stack than the original did of its
+ * own, and macOS gives a second thread 512 KB. Pages count when touched. */
+#define THREAD_STACK (16u << 20)
 static void *thread_trampoline(void *p) {
     struct thread_arg *a = (struct thread_arg *)p;
     hle_thread_id_adopt(a->tid);                     /* the id CreateThread gave out (PostThreadMessageA) */
@@ -50,7 +54,12 @@ static void k_CreateThread(void) {             /* (sa, stack, start, param, flag
     a->tid = hle_thread_id_new();
     uint32_t h = hle_handle_alloc(HLE_H_THREAD, a);
     pthread_t t;
-    if (!h || pthread_create(&t, NULL, thread_trampoline, a) != 0) { if (h) hle_handle_close(h); free(a); RET(0, 6); }
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, THREAD_STACK);
+    int failed = !h || pthread_create(&t, &at, thread_trampoline, a) != 0;
+    pthread_attr_destroy(&at);
+    if (failed) { if (h) hle_handle_close(h); free(a); RET(0, 6); }
     pthread_detach(t);
     uint32_t ptid = A32(5); if (ptid) MEM32(ptid) = a->tid;
     RET(h, 6);
@@ -62,6 +71,18 @@ static void k_ResumeThread(void) {
     if (prev > 0) a->suspend = prev - 1;
     RET((uint32_t)prev, 1);
 }
+/* SuspendThread: the thread stops where it next takes the machine back (after
+ * a wait, a yield, an import; hle_block_end), so it holds no lock of the
+ * host's when it does. MFC starts every thread this way: suspended, run up to
+ * an event, suspended again, resumed by AfxBeginThread. */
+static void k_SuspendThread(void) {
+    struct thread_arg *a = (struct thread_arg *)hle_handle_obj(A32(0), HLE_H_THREAD);
+    if (!a) RET(0xFFFFFFFFu, 1);
+    int prev = a->suspend++;
+    if (a == t_self) hle_block_begin(), hle_block_end();
+    RET((uint32_t)prev, 1);
+}
+int hle_thread_suspended(void) { return t_self && t_self->suspend > 0; }
 /* ExitThread from lifted code: the machine is given up first (the thread
  * will never hand it back), then the thread ends where it stands. */
 static void k_ExitThread(void) {
@@ -78,8 +99,16 @@ int hle_thread_done(uint32_t h) {
     struct thread_arg *a = (struct thread_arg *)hle_handle_obj(h, HLE_H_THREAD);
     return a && a->done;
 }
-static void k_SetThreadPriority(void) { RET(1, 2); }
-static void k_GetThreadPriority(void) { RET(0, 1); }
+/* Priorities are remembered, for the guest to read back and for a host to go
+ * by (hle_thread_priority); the host's scheduler is not told. */
+static int *prio_of(uint32_t h) {
+    if (h == 0xFFFFFFFEu) return t_self ? &t_self->prio : &g_main_prio;   /* GetCurrentThread() */
+    struct thread_arg *a = (struct thread_arg *)hle_handle_obj(h, HLE_H_THREAD);
+    return a ? &a->prio : NULL;
+}
+int hle_thread_priority(void) { return *prio_of(0xFFFFFFFEu); }
+static void k_SetThreadPriority(void) { int *p = prio_of(A32(0)); if (p) *p = (int32_t)A32(1); RET(1, 2); }
+static void k_GetThreadPriority(void) { int *p = prio_of(A32(0)); RET(p ? *p : 0, 1); }
 static void k_GetCurrentThread(void)  { RET(0xFFFFFFFEu, 0); }
 
 /* --- standard handles --- */
@@ -91,9 +120,10 @@ static void k_SetStdHandle(void) { RET(1, 2); }
 static void k_SetHandleCount(void){ RET(A32(0), 1); }
 
 /* --- codepages --- */
-static void k_GetACP(void)  { RET(1252u, 0); }     /* Windows-1252 */
+int hle_code_page = 1252;
+static void k_GetACP(void)  { RET((uint32_t)hle_code_page, 0); }
 static void k_GetOEMCP(void){ RET(437u, 0); }
-static void k_IsValidCodePage(void) { uint32_t cp = A32(0); RET(cp == 1252u || cp == 437u || cp == 0u || cp == 1u, 1); }
+static void k_IsValidCodePage(void) { uint32_t cp = A32(0); RET(cp == 1252u || cp == 1250u || cp == 437u || cp == 0u || cp == 1u, 1); }
 static void k_GetCPInfo(void) {                    /* (cp, &CPINFO) */
     uint8_t *ci = (uint8_t *)APTR(1);
     if (ci) { memset(ci, 0, 20); *(uint32_t *)ci = 1; ci[4] = (uint8_t)'?'; } /* MaxCharSize=1, DefaultChar='?' */
@@ -395,16 +425,32 @@ static void k_SetEnvironmentVariableA(void) {      /* (name, value or NULL) */
     RET(1, 2);
 }
 
-/* --- unicode conversion: Windows-1252 is Latin-1 plus 0x80..0x9F --- */
+/* --- unicode conversion: Windows-1252 is Latin-1 plus 0x80..0x9F; 1250 (Central
+ * European) has its own upper half. Any other code page is taken for 1252. --- */
 static const uint16_t g_cp1252_hi[32] = {
     0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
     0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178 };
-static uint16_t to_wide(uint8_t c) { return c >= 0x80 && c < 0xA0 ? g_cp1252_hi[c - 0x80] : c; }
-static int to_narrow(uint16_t w) {
-    if (w < 0x80 || (w >= 0xA0 && w < 0x100)) return w;
-    for (int i = 0; i < 32; i++) if (g_cp1252_hi[i] == w) return 0x80 + i;
+static const uint16_t g_cp1250_hi[128] = {
+    0x20AC, 0x81, 0x201A, 0x83, 0x201E, 0x2026, 0x2020, 0x2021, 0x88, 0x2030, 0x0160, 0x2039, 0x015A, 0x0164, 0x017D, 0x0179,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x98, 0x2122, 0x0161, 0x203A, 0x015B, 0x0165, 0x017E, 0x017A,
+    0xA0, 0x02C7, 0x02D8, 0x0141, 0xA4, 0x0104, 0xA6, 0xA7, 0xA8, 0xA9, 0x015E, 0xAB, 0xAC, 0xAD, 0xAE, 0x017B,
+    0xB0, 0xB1, 0x02DB, 0x0142, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0x0105, 0x015F, 0xBB, 0x013D, 0x02DD, 0x013E, 0x017C,
+    0x0154, 0xC1, 0xC2, 0x0102, 0xC4, 0x0139, 0x0106, 0xC7, 0x010C, 0xC9, 0x0118, 0xCB, 0x011A, 0xCD, 0xCE, 0x010E,
+    0x0110, 0x0143, 0x0147, 0xD3, 0xD4, 0x0150, 0xD6, 0xD7, 0x0158, 0x016E, 0xDA, 0x0170, 0xDC, 0xDD, 0x0162, 0xDF,
+    0x0155, 0xE1, 0xE2, 0x0103, 0xE4, 0x013A, 0x0107, 0xE7, 0x010D, 0xE9, 0x0119, 0xEB, 0x011B, 0xED, 0xEE, 0x010F,
+    0x0111, 0x0144, 0x0148, 0xF3, 0xF4, 0x0151, 0xF6, 0xF7, 0x0159, 0x016F, 0xFA, 0x0171, 0xFC, 0xFD, 0x0163, 0x02D9 };
+uint16_t hle_char_to_wide(int code_page, uint8_t c) {
+    if (c < 0x80) return c;
+    if (code_page == 1250) return g_cp1250_hi[c - 0x80];
+    return c < 0xA0 ? g_cp1252_hi[c - 0x80] : c;
+}
+int hle_wide_to_char(int code_page, uint16_t w) {
+    if (w < 0x80) return w;
+    for (int c = 0x80; c < 0x100; c++) if (hle_char_to_wide(code_page, (uint8_t)c) == w) return c;
     return -1;
 }
+/* CP_ACP, CP_OEMCP, CP_MACCP and CP_THREAD_ACP are the system's own. */
+static int codepage_of(uint32_t cp) { return cp <= 3 ? hle_code_page : (int)cp; }
 static void k_MultiByteToWideChar(void) {          /* (cp,fl,src,srcN,dst,dstN) */
     const uint8_t *src = (const uint8_t *)APTR(2);
     int srcN = (int)A32(3), dstN = (int)A32(5);
@@ -413,7 +459,7 @@ static void k_MultiByteToWideChar(void) {          /* (cp,fl,src,srcN,dst,dstN) 
     int n = srcN < 0 ? (int)strlen((const char *)src) + 1 : srcN;
     if (!dstN) RET((uint32_t)n, 6);
     if (dstN < n) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 6); }
-    for (int i = 0; i < n; i++) dst[i] = to_wide(src[i]);
+    for (int i = 0; i < n; i++) dst[i] = hle_char_to_wide(codepage_of(A32(0)), src[i]);
     RET((uint32_t)n, 6);
 }
 static void k_WideCharToMultiByte(void) {          /* (cp,fl,src,srcN,dst,dstN,defChar,&usedDef) */
@@ -427,7 +473,7 @@ static void k_WideCharToMultiByte(void) {          /* (cp,fl,src,srcN,dst,dstN,d
     if (dstN < n) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 8); }
     int used = 0;
     for (int i = 0; i < n; i++) {
-        int c = to_narrow(src[i]);
+        int c = hle_wide_to_char(codepage_of(A32(0)), src[i]);
         if (c < 0) c = A32(6) ? *(const uint8_t *)APTR(6) : '?', used = 1;
         dst[i] = (uint8_t)c;
     }
@@ -536,6 +582,7 @@ const win32hle_shim win32hle_kernel32_crt[] = {
     { "LoadModule",                   k_LoadModule },
     { "CreateThread",                 k_CreateThread },
     { "ResumeThread",                 k_ResumeThread },
+    { "SuspendThread",                k_SuspendThread },
     { "ExitThread",                   k_ExitThread },
     { "GetExitCodeThread",            k_GetExitCodeThread },
     { "SetThreadPriority",            k_SetThreadPriority },

@@ -11,6 +11,11 @@
  * desktop's font substitution would: Arial and MS Sans Serif to Liberation
  * Sans (Arial's metrics), Times to Liberation Serif, Courier to Liberation
  * Mono, else DejaVu, found by fontconfig (fc-match) or in the usual places.
+ *
+ * DrawTextA lays its text out by GDI's own measures: a face's height and
+ * ascent from its VDMX table, whole-pixel hinted advances. With smoothing off
+ * its pixels are Windows' too. TextOutA and GetTextMetricsA, which came first,
+ * still use SDL_ttf's ascent, a pixel off for some faces.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -40,7 +45,10 @@ typedef struct {
 static dc_t g_dc[MAX_DC], g_saved[MAX_DC];
 #define DC_BASE 0x0DC10000u
 
-typedef struct { int used; int height, width, weight, italic, quality; char face[32]; TTF_Font *ttf; int crisp, synth_bold, underline; } font_t;
+typedef struct {
+    int used; int height, width, weight, italic, quality; char face[32]; TTF_Font *ttf; int crisp, synth_bold, underline;
+    int charset, asc, desc, ave;                         /* LOGFONT's lfCharSet; GDI's metrics for it, once it is open */
+} font_t;
 #define MAX_FONTS 1024                    /* Civilization III: 37 sizes in each of 8 styles */
 static font_t g_font[MAX_FONTS];
 #define FONT_BASE 0x0DF10000u
@@ -126,30 +134,77 @@ static TTF_Font *open_font(const char *path, int size) {
     if (i < 0) return TTF_OpenFont(path, size);
     return TTF_OpenFontRW(SDL_RWFromConstMem(g_font_files[i].data, (int)g_font_files[i].n), 1, size);
 }
+/* A table of a font file, and its length; NULL when it has none. */
+static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static uint32_t be32(const uint8_t *p) { return be16(p) << 16 | be16(p + 2); }
+static const uint8_t *font_table(const char *path, const char *tag, uint32_t *len) {
+    int i = font_data(path);
+    const uint8_t *p = i < 0 ? NULL : (const uint8_t *)g_font_files[i].data;
+    uint32_t n = p ? (uint32_t)g_font_files[i].n : 0;
+    if (n < 12) return NULL;
+    for (uint32_t t = 0, nt = be16(p + 4); t < nt && 28 + 16 * t <= n; t++) {
+        const uint8_t *e = p + 12 + 16 * t;
+        uint32_t o = be32(e + 8), l = be32(e + 12);
+        if (memcmp(e, tag, 4) || o > n) continue;
+        *len = l < n - o ? l : n - o;
+        return p + o;
+    }
+    return NULL;
+}
 /* Whether Windows smooths this face at this size: its 'gasp' table says,
  * range by range (GASP_DOGRAY); with none, it does. Civilization III's
  * Lucida Sans says no from 9 to 22 px, and its menus are drawn crisp. */
 static int gasp_gray(const char *path, int ppem) {
-    int i = font_data(path);
-    if (i < 0) return 1;
-    const uint8_t *p = (const uint8_t *)g_font_files[i].data;
-    long n = g_font_files[i].n;
-#define BE16(o) ((uint32_t)p[o] << 8 | p[(o) + 1])
-#define BE32(o) (BE16(o) << 16 | BE16((o) + 2))
-    if (n < 12) return 1;
-    for (uint32_t t = 0, nt = BE16(4); t < nt && 12 + 16 * (long)t + 16 <= n; t++) {
-        uint32_t e = 12 + 16 * t;
-        if (memcmp(p + e, "gasp", 4)) continue;
-        uint32_t o = BE32(e + 8);
-        if ((long)o + 4 > n) return 1;
-        for (uint32_t r = 0, nr = BE16(o + 2); r < nr && (long)(o + 4 + 4 * r + 4) <= n; r++)
-            if ((uint32_t)ppem <= BE16(o + 4 + 4 * r)) return (BE16(o + 6 + 4 * r) & 2) != 0;
-        return 1;
+    uint32_t n;
+    const uint8_t *p = font_table(path, "gasp", &n);
+    if (!p || n < 4) return 1;
+    for (uint32_t r = 0, nr = be16(p + 2); r < nr && 8 + 4 * r <= n; r++)
+        if ((uint32_t)ppem <= be16(p + 4 + 4 * r)) return (be16(p + 6 + 4 * r) & 2) != 0;
+    return 1;
+}
+/* A face's ascent, descent and average width at an em of so many pixels, as
+ * GDI reports them: what the face's VDMX table says its hinted glyphs reach at
+ * that size, else its OS/2 table's Windows ascent and descent to scale. */
+static int gdi_metrics(const char *path, int em, int *asc, int *desc, int *ave) {
+    uint32_t n, hn, vn;
+    const uint8_t *os2 = font_table(path, "OS/2", &n), *head = font_table(path, "head", &hn), *v = font_table(path, "VDMX", &vn);
+    if (!os2 || n < 78 || !head || hn < 20 || !be16(head + 18)) return 0;
+    int upem = (int)be16(head + 18);
+    *asc = ((int)be16(os2 + 74) * em + upem / 2) / upem, *desc = ((int)be16(os2 + 76) * em + upem / 2) / upem;
+    *ave = ((int)be16(os2 + 2) * em + upem / 2) / upem;
+    for (uint32_t r = 0, nr = v && vn >= 6 ? be16(v + 4) : 0; r < nr && 6 + 4 * nr + 2 * nr <= vn; r++) {
+        const uint8_t *q = v + 6 + 4 * r;                /* charset, x ratio, y ratio from, to: the group for square pixels */
+        if (q[1] && (q[1] < q[2] || q[1] > q[3])) continue;
+        uint32_t g = be16(v + 6 + 4 * nr + 2 * r);
+        for (uint32_t k = 0, nk = g + 4 <= vn ? be16(v + g) : 0; k < nk && g + 4 + 6 * k + 6 <= vn; k++) {
+            const uint8_t *e = v + g + 4 + 6 * k;        /* the em, the highest row, the lowest */
+            if ((int)be16(e) == em) *asc = (int16_t)be16(e + 2), *desc = -(int16_t)be16(e + 4);
+        }
+        break;
     }
     return 1;
-#undef BE16
-#undef BE32
 }
+/* The face's name as Windows gives it, in the system's code page: FreeType's
+ * has a '?' for the trademark sign in "Folkard(tm)". */
+static int font_family(const char *path, char *out, size_t room) {
+    uint32_t n;
+    const uint8_t *p = font_table(path, "name", &n);
+    for (uint32_t k = 0, nk = p && n >= 6 ? be16(p + 2) : 0; k < nk && 6 + 12 * k + 12 <= n; k++) {
+        const uint8_t *e = p + 6 + 12 * k;               /* platform, encoding, language, name, length, offset */
+        uint32_t len = be16(e + 8), at = be16(p + 4) + be16(e + 10);
+        if (be16(e) != 3 || be16(e + 6) != 1 || (be16(e + 4) & 0x3FF) != 9 || at + len > n) continue;   /* Windows', the family, in English */
+        size_t i = 0;
+        for (; i < len / 2 && i + 1 < room; i++) {
+            int c = hle_wide_to_char(hle_code_page, (uint16_t)be16(p + at + 2 * i));
+            out[i] = (char)(c < 0 ? '?' : c);
+        }
+        out[i] = 0;
+        return i > 0;
+    }
+    return 0;
+}
+static int g_smooth = 1;
+void hle_gdi_smooth_text(int on) { g_smooth = on; }
 
 /* Fonts the guest added from its own files (AddFontResourceA, through a .fot
  * CreateScalableFontResourceA made): face name and TrueType file. A game
@@ -189,7 +244,8 @@ static void g_AddFontResourceA(void) {
         RET(0, 1);
     }
     TTF_Font *f = open_font(path, 12);
-    const char *family = f ? TTF_FontFaceFamilyName(f) : NULL;
+    char own[64];
+    const char *family = !f ? NULL : font_family(path, own, sizeof own) ? own : TTF_FontFaceFamilyName(f);
     if (family && g_nadded < MAX_ADDED) {
         snprintf(g_added[g_nadded].family, sizeof g_added[0].family, "%s", family);
         snprintf(g_added[g_nadded++].path, sizeof g_added[0].path, "%s", path);
@@ -257,8 +313,9 @@ static TTF_Font *ttf_of(font_t *f) {
      * raster: a program that reads its label pixels back (eJay 2's sample
      * blocks, in Small Fonts) expects exactly the text colour or not. */
     int raster = !strcasecmp(f->face, "Small Fonts") || !strcasecmp(f->face, "Terminal") || !strcasecmp(f->face, "Fixedsys");
-    f->crisp = raster || f->quality == 3 || (f->quality != 4 && f->quality != 5 && !gasp_gray(file, em));   /* not ANTIALIASED, CLEARTYPE */
+    f->crisp = raster || !g_smooth || f->quality == 3 || (f->quality != 4 && f->quality != 5 && !gasp_gray(file, em));   /* not ANTIALIASED, CLEARTYPE */
     if (!f->ttf) return NULL;
+    if (!gdi_metrics(file, em, &f->asc, &f->desc, &f->ave)) f->asc = TTF_FontAscent(f->ttf), f->desc = -TTF_FontDescent(f->ttf), f->ave = em / 2;
     /* Crisp text is hinted fully, as GDI hints it, advances included: what
      * FreeType does only for monochrome. */
     TTF_SetFontHinting(f->ttf, f->crisp ? TTF_HINTING_MONO : TTF_HINTING_NORMAL);
@@ -277,7 +334,7 @@ static void g_CreateFontA(void) {                        /* (h, w, esc, orient, 
             memset(f, 0, sizeof *f);
             f->used = 1, f->height = (int)A32(0), f->weight = (int)A32(4), f->italic = A32(5) != 0, f->quality = (int)A32(11);
             f->width = (int)A32(1);                       /* as LOGFONT's lfWidth (#160) */
-            f->underline = A32(6) != 0;
+            f->underline = A32(6) != 0, f->charset = (int)(A32(8) & 0xFF);
             snprintf(f->face, sizeof f->face, "%s", ASTR(13) ? ASTR(13) : "Arial");
             RET(FONT_BASE + (uint32_t)i, 14);
         }
@@ -291,7 +348,7 @@ static void g_CreateFontIndirectA(void) {                /* LOGFONTA: height, wi
             memset(f, 0, sizeof *f);
             f->used = 1, f->height = (int)MEM32(lf), f->weight = (int)MEM32(lf + 16), f->italic = MEM8(lf + 20) != 0, f->quality = MEM8(lf + 26);
             f->width = (int)MEM32(lf + 4);
-            f->underline = MEM8(lf + 21) != 0;
+            f->underline = MEM8(lf + 21) != 0, f->charset = MEM8(lf + 23);
             snprintf(f->face, sizeof f->face, "%s", (const char *)hle_ptr(lf + 28));
             if (win32hle_trace) fprintf(stderr, "[gdi] CreateFontIndirectA(\"%s\", height %d, width %d, weight %d, italic %d, underline %d, quality %d)\n",
                                         f->face, f->height, (int)MEM32(lf + 4), f->weight, f->italic, MEM8(lf + 21), f->quality);
@@ -607,16 +664,28 @@ static float hscale(const font_t *f, TTF_Font *t) {
 }
 static int scaled(int w, float sx) { return sx == 1.0f ? w : (int)((float)w * sx + 0.5f); }
 
+/* The guest's text as its font's character set reads it (Central European, the
+ * system's own for DEFAULT_CHARSET, else Western), ended with a 0. A symbol
+ * face has its pictures from 0xF000. */
+static int wide_text(const font_t *f, TTF_Font *t, const char *s, int n, uint16_t *out, int room) {
+    int cp = f->charset == 238 ? 1250 : f->charset == 1 ? hle_code_page : 1252, k = 0;
+    for (; k < n && k < room - 1; k++) {
+        uint16_t c = hle_char_to_wide(cp, (uint8_t)s[k]), symbol = (uint16_t)(0xF000 | (uint8_t)s[k]);
+        out[k] = c > ' ' && !TTF_GlyphIsProvided(t, c) && TTF_GlyphIsProvided(t, symbol) ? symbol : c;
+    }
+    out[k] = 0;
+    return k;
+}
+
 static void g_GetTextExtentPoint32A(void) {              /* (hdc, text, n, &SIZE) */
     dc_t *d = DC(A32(0));
     font_t *f = FONT(d ? d->font : SYSTEM_FONT);
     TTF_Font *t = ttf_of(f);
     int n = (int)A32(2), w = 6 * n, h = 13;
     if (t && n > 0) {
-        char buf[1024];
-        if (n >= (int)sizeof buf) n = sizeof buf - 1;
-        memcpy(buf, APTR(1), (size_t)n), buf[n] = 0;
-        TTF_SizeText(t, buf, &w, &h);
+        uint16_t buf[1024];
+        n = wide_text(f, t, ASTR(1), n, buf, 1024);
+        TTF_SizeUNICODE(t, buf, &w, &h);
         w = scaled(w, hscale(f, t));
         if (f->synth_bold) w += n;                       /* a pixel more per character */
     } else if (t) {
@@ -708,9 +777,9 @@ static void ink_from(uint8_t *ink, int iw, int ih, int x0, SDL_Surface *s) {
         }
     SDL_UnlockSurface(s);
 }
-static SDL_Surface *render(const font_t *f, TTF_Font *t, const char *s) {
+static SDL_Surface *render(const font_t *f, TTF_Font *t, const uint16_t *s) {
     SDL_Color white = { 255, 255, 255, 255 };
-    return f->crisp ? TTF_RenderText_Solid(t, s, white) : TTF_RenderText_Blended(t, s, white);
+    return f->crisp ? TTF_RenderUNICODE_Solid(t, s, white) : TTF_RenderUNICODE_Blended(t, s, white);
 }
 /* The ink stretched or squeezed across to a width of nw, each new column
  * the average of the old ones it covers. */
@@ -730,9 +799,9 @@ static uint8_t *ink_scale(uint8_t *ink, int iw, int ih, int nw) {
     free(ink);
     return out;
 }
-static uint8_t *text_ink(const font_t *f, TTF_Font *t, const char *buf, int n, int *iw, int *ih) {
+static uint8_t *text_ink(const font_t *f, TTF_Font *t, const uint16_t *buf, int n, int *iw, int *ih) {
     int w, h;
-    if (TTF_SizeText(t, buf, &w, &h) != 0) return NULL;
+    if (TTF_SizeUNICODE(t, buf, &w, &h) != 0) return NULL;
     *iw = w + (f->synth_bold ? n + 1 : 0), *ih = h;
     uint8_t *ink = (uint8_t *)calloc((size_t)*iw * *ih + 1, 1);
     if (!f->synth_bold) {
@@ -741,9 +810,9 @@ static uint8_t *text_ink(const font_t *f, TTF_Font *t, const char *buf, int n, i
         return ink;
     }
     for (int k = 0, x = 0; k < n; k++) {
-        char one[2] = { buf[k], 0 };
+        uint16_t one[2] = { buf[k], 0 };
         int adv = 0;
-        if (TTF_GlyphMetrics(t, (uint8_t)buf[k], NULL, NULL, NULL, NULL, &adv) != 0) TTF_SizeText(t, one, &adv, NULL);
+        if (TTF_GlyphMetrics(t, buf[k], NULL, NULL, NULL, NULL, &adv) != 0) TTF_SizeUNICODE(t, one, &adv, NULL);
         SDL_Surface *s = render(f, t, one);
         if (s) ink_from(ink, *iw, *ih, x, s), ink_from(ink, *iw, *ih, x + 1, s), SDL_FreeSurface(s);
         x += adv + 1;
@@ -758,9 +827,8 @@ static void g_TextOutA(void) {                           /* (hdc, x, y, text, n)
     font_t *f = FONT(d->font);
     TTF_Font *t = ttf_of(f);
     if (!t) RET(1, 5);
-    char buf[1024];
-    if (n >= (int)sizeof buf) n = sizeof buf - 1;
-    memcpy(buf, APTR(3), (size_t)n), buf[n] = 0;
+    uint16_t buf[1024];
+    n = wide_text(f, t, ASTR(3), n, buf, 1024);
     int iw, ih;
     uint8_t *ink = text_ink(f, t, buf, n, &iw, &ih);
     if (!ink) RET(1, 5);
@@ -787,6 +855,127 @@ static void g_TextOutA(void) {                           /* (hdc, x, y, text, n)
     }
     free(ink);
     RET(1, 5);
+}
+
+/* ---- DrawText ---- */
+enum { DT_CENTER = 1, DT_RIGHT = 2, DT_VCENTER = 4, DT_BOTTOM = 8, DT_WORDBREAK = 0x10, DT_SINGLELINE = 0x20, DT_EXPANDTABS = 0x40,
+       DT_NOCLIP = 0x100, DT_CALCRECT = 0x400, DT_NOPREFIX = 0x800 };
+typedef struct { font_t *f; TTF_Font *t; float sx; int fmt, room; } layout_t;
+
+/* How far a character moves the pen that is x into the line. */
+static int advance(const layout_t *o, uint16_t c, int x) {
+    int adv = 0, tab = 8 * o->f->ave;
+    if (c == '\t' && (o->fmt & DT_EXPANDTABS) && tab > 0) return tab - x % tab;
+    if (TTF_GlyphMetrics(o->t, c, NULL, NULL, NULL, NULL, &adv) != 0) return 0;
+    return scaled(adv + o->f->synth_bold, o->sx);
+}
+/* The line that starts at s[i]: its end, where the next one starts, and its
+ * width. It ends at a CR or LF or both; with DT_WORDBREAK before the word that
+ * does not fit, and the spaces there belong to neither line. A word wider than
+ * the room stays whole. */
+static int text_line(const layout_t *o, const uint16_t *s, int n, int i, int *end, int *next) {
+    int one = o->fmt & DT_SINGLELINE, wrap = !one && (o->fmt & DT_WORDBREAK), w = 0, brk = i, brk_w = 0, k = i;
+    for (; k < n && (one || (s[k] != '\r' && s[k] != '\n')); k++) {
+        int adv = advance(o, s[k], w);
+        if (s[k] == ' ') { if (k > i && s[k - 1] != ' ') brk = k, brk_w = w; }
+        else if (wrap && w + adv > o->room && brk > i) {
+            for (*end = k = brk; k < n && s[k] == ' '; ) k++;
+            *next = k;
+            return brk_w;
+        }
+        w += adv;
+    }
+    *end = k;
+    if (k < n) k += s[k] == '\r' && k + 1 < n && s[k + 1] == '\n' ? 2 : 1;
+    *next = k;
+    return w;
+}
+/* A run of text with its cell's top left corner at x, y in the DC's pixels,
+ * inside the clip rectangle c. */
+static void text_run(dc_t *d, const layout_t *o, const uint16_t *s, int n, int x, int y, int w, const int *c) {
+    uint16_t buf[1024];
+    int iw, ih, pen = 0, left = 0, up = 0, asc = TTF_FontAscent(o->t);
+    if (n > 1023) n = 1023;
+    memcpy(buf, s, (size_t)n * 2), buf[n] = 0;
+    /* SDL_ttf moves its picture right and down when a glyph starts left of the
+     * pen or rises above the ascent */
+    for (int k = 0; k < n; k++) {
+        int minx, maxy, adv;
+        if (TTF_GlyphMetrics(o->t, buf[k], &minx, NULL, NULL, &maxy, &adv) != 0) continue;
+        if (pen + minx < left) left = pen + minx;
+        if (maxy - asc > up) up = maxy - asc;
+        pen += adv + o->f->synth_bold;
+    }
+    uint8_t *ink = n > 0 ? text_ink(o->f, o->t, buf, n, &iw, &ih) : NULL;
+    if (!ink) return;
+    if (o->sx != 1.0f) {
+        int nw = scaled(iw, o->sx);
+        ink = ink_scale(ink, iw, ih, nw), iw = nw < 1 ? 1 : nw, left = scaled(left, o->sx);
+    }
+    uint32_t fg = pack(d, d->text), bg = pack(d, d->bk);
+    if (d->bkmode == OPAQUE)
+        for (int py = y < c[1] ? c[1] : y; py < y + o->f->asc + o->f->desc && py < c[3]; py++)
+            for (int px = x < c[0] ? c[0] : x; px < x + w && px < c[2]; px++) put(d, px, py, bg);
+    for (int j = 0; j < ih; j++) {
+        int py = y + o->f->asc - asc - up + j;
+        for (int i = 0; i < iw && py >= c[1] && py < c[3]; i++) {
+            int px = x + left + i, a = ink[j * iw + i];
+            if (a && px >= c[0] && px < c[2]) put(d, px, py, mix(d, get(d, px, py), fg, a));
+        }
+    }
+    free(ink);
+}
+static void g_DrawTextA(void) {                          /* (hdc, text, n, &RECT, format) -> the text's height */
+    dc_t *d = DC(A32(0));
+    const char *text = ASTR(1);
+    int n = (int)A32(2), widest = 0;
+    uint32_t rc = A32(3);
+    layout_t o = { .f = FONT(d ? d->font : SYSTEM_FONT), .fmt = (int)A32(4) };
+    if (!text || !rc) RET(0, 5);
+    if (n < 0) n = (int)strlen(text);
+    int l = (int)MEM32(rc), top = (int)MEM32(rc + 4), r = (int)MEM32(rc + 8), b = (int)MEM32(rc + 12);
+    if (win32hle_trace) fprintf(stderr, "[gdi] DrawTextA(\"%.*s\", %d,%d-%d,%d, 0x%X) in %s, color %06X\n", n, text, l, top, r, b, (unsigned)o.fmt, o.f->face, d ? d->text : 0);
+    if (!(o.t = ttf_of(o.f))) {                          /* no font on this machine: a guess at the size */
+        if (o.fmt & DT_CALCRECT) MEM32(rc + 8) = (uint32_t)(l + n * 6), MEM32(rc + 12) = (uint32_t)(top + 13);
+        RET(13, 5);
+    }
+    o.sx = hscale(o.f, o.t), o.room = r - l;
+    uint16_t *s = (uint16_t *)malloc(((size_t)n + 1) * 2);
+    n = wide_text(o.f, o.t, text, n, s, n + 1);
+    if (!(o.fmt & DT_NOPREFIX)) {                        /* '&' marks a menu letter, "&&" is one; the letter's line is not drawn */
+        int k = 0;
+        for (int i = 0; i < n; i++) if (s[i] != '&' || (++i < n)) s[k++] = s[i];
+        n = k;
+    }
+    int height = o.f->asc + o.f->desc, y = top;
+    if (o.fmt & DT_SINGLELINE) y = o.fmt & DT_VCENTER ? top + (b - top - height) / 2 : o.fmt & DT_BOTTOM ? b - height : top;
+    int from = y, ox = d ? d->vox - d->wox : 0, oy = d ? d->voy - d->woy : 0;
+    int c[4] = { 0, 0, d ? d->w : 0, d ? d->h : 0 };
+    if (!(o.fmt & DT_NOCLIP)) {
+        if (l + ox > c[0]) c[0] = l + ox;
+        if (top + oy > c[1]) c[1] = top + oy;
+        if (r + ox < c[2]) c[2] = r + ox;
+        if (b + oy < c[3]) c[3] = b + oy;
+    }
+    if (!n) y += height;
+    for (int i = 0, end, next; i < n; i = next, y += height) {
+        int w = text_line(&o, s, n, i, &end, &next);
+        if (w > widest) widest = w;
+        if ((o.fmt & DT_CALCRECT) || !d || !d->px || (d->bpp != 16 && d->bpp != 32)) continue;
+        int x0 = o.fmt & DT_CENTER ? l + (o.room - w) / 2 : o.fmt & DT_RIGHT ? r - w : l, x = 0;
+        while (i < end) {                                /* a run up to a tab, then the tab */
+            int k = i, rw = 0;
+            while (k < end && !(s[k] == '\t' && (o.fmt & DT_EXPANDTABS))) rw += advance(&o, s[k++], 0);
+            text_run(d, &o, s + i, k - i, x0 + x + ox, y + oy, rw, c);
+            x += rw;
+            if (k < end) x += advance(&o, '\t', x), k++;
+            i = k;
+        }
+        if (d->win) g_win_seq++;
+    }
+    free(s);
+    if (o.fmt & DT_CALCRECT) MEM32(rc + 8) = (uint32_t)(l + widest), MEM32(rc + 12) = (uint32_t)(n ? y : top);
+    RET((uint32_t)(y - from), 5);
 }
 
 /* ---- drawing ---- */
@@ -906,6 +1095,6 @@ const win32hle_shim win32hle_gdidc[] = {
     { "GetBkMode", g_GetBkMode }, { "SetViewportOrgEx", g_SetViewportOrgEx }, { "SetWindowOrgEx", g_SetWindowOrgEx },
     { "DPtoLP", g_DPtoLP }, { "SetGraphicsMode", g_SetGraphicsMode }, { "ModifyWorldTransform", g_ModifyWorldTransform },
     { "GetTextExtentPoint32A", g_GetTextExtentPoint32A }, { "GetTextExtentPointA", g_GetTextExtentPoint32A },
-    { "GetTextMetricsA", g_GetTextMetricsA }, { "TextOutA", g_TextOutA },
+    { "GetTextMetricsA", g_GetTextMetricsA }, { "TextOutA", g_TextOutA }, { "DrawTextA", g_DrawTextA },
     { 0, 0 }
 };

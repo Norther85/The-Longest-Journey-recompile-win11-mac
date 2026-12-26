@@ -613,68 +613,139 @@ static void k_GetDriveTypeA(void) {
     RET(hle_host_path(path, host, sizeof host) && host[0] ? 3u : 1u, 1);
 }
 
-/* ---- .ini profile: a minimal reader/writer over a flat key=value file ----
- * Enough for a game remembering settings; sections are honoured on read. */
-static FILE *ini_open(const char *file, const char *mode) {
-    char path[1024];
-    if (!file) return NULL;
-    if (mode[0] == 'r') hle_host_path(file, path, sizeof path);
-    else { hle_host_path_for_write(file, path, sizeof path, mode[0] == 'a' || strchr(mode, '+') != NULL); hle_path_changed(); }
-    return fopen(path, mode);
+/* ---- .ini profiles ----
+ * As Windows reads and writes them: names without case, the spaces around
+ * names and values cut, a value's quotes taken off, ';' lines passed over. A
+ * write changes its one line, so comments and order stay; a new key goes after
+ * its section's last line, a new section at the end. */
+typedef struct {
+    const char *start, *s, *e;                           /* the line, and its text without the spaces around it */
+    const char *name, *name_end, *val, *val_end;
+    char kind;                                           /* '[' a section, '=' a key, 0 anything else */
+} ini_line;
+
+static char *ini_load(const char *host) {                /* the whole file, for free(); "" when there is none */
+    FILE *f = fopen(host, "rb");
+    long n = f && fseek(f, 0, SEEK_END) == 0 ? ftell(f) : 0;
+    char *text = (char *)calloc((size_t)(n > 0 ? n : 0) + 1, 1);
+    if (n > 0) rewind(f), text[fread(text, 1, (size_t)n, f)] = 0;
+    if (f) fclose(f);
+    return text;
 }
-static int ini_find_section(FILE *f, const char *section) {
-    char line[512]; char want[256];
-    snprintf(want, sizeof want, "[%s]", section);
-    rewind(f);
-    while (fgets(line, sizeof line, f))
-        if (line[0] == '[' && !strncasecmp(line, want, strlen(want))) return 1;
+static char *ini_read(const char *guest) {
+    char path[1024] = "";
+    if (guest) hle_host_path(guest, path, sizeof path);
+    return ini_load(path);
+}
+static int ini_blank(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+static void ini_cut(const char **s, const char **e) {
+    while (*s < *e && ini_blank(**s)) ++*s;
+    while (*e > *s && ini_blank((*e)[-1])) --*e;
+}
+static int ini_next(const char **at, ini_line *l) {
+    size_t n = strcspn(*at, "\n");
+    const char *eq;
+    if (!**at) return 0;
+    l->start = l->s = *at, l->e = *at + n, l->kind = 0;
+    *at += n + (l->e[0] == '\n');
+    ini_cut(&l->s, &l->e);
+    if (l->s < l->e && l->s[0] == '[') {
+        l->kind = '[', l->name = l->s + 1, l->name_end = l->e;
+        while (l->name_end > l->name && l->name_end[0] != ']') l->name_end--;
+        ini_cut(&l->name, &l->name_end);
+    } else if (l->s < l->e && l->s[0] != ';' && (eq = (const char *)memchr(l->s, '=', (size_t)(l->e - l->s))) != NULL) {
+        l->kind = '=', l->name = l->s, l->name_end = eq, l->val = eq + 1, l->val_end = l->e;
+        ini_cut(&l->name, &l->name_end);
+        ini_cut(&l->val, &l->val_end);
+    }
+    return 1;
+}
+static int ini_is(const ini_line *l, const char *name) {
+    size_t n = strlen(name);
+    return (size_t)(l->name_end - l->name) == n && !strncasecmp(l->name, name, n);
+}
+static int ini_find(const char *text, const char *sec, const char *key, ini_line *l) {
+    for (int in = 0; ini_next(&text, l); ) {
+        if (l->kind == '[') { if (in) return 0; in = ini_is(l, sec); }
+        else if (in && l->kind == '=' && ini_is(l, key)) return 1;
+    }
     return 0;
 }
+
 static void k_GetPrivateProfileStringA(void) {           /* (sec,key,def,buf,size,file) */
-    const char *sec = ASTR(0), *key = ASTR(1), *def = ASTR(2);
-    char *buf = ASTR(3); uint32_t size = A32(4); const char *file = ASTR(5);
-    const char *val = def ? def : "";
-    char line[512];
-    FILE *f = ini_open(file, "r");
-    if (f && sec && key && ini_find_section(f, sec)) {
-        size_t kl = strlen(key);
-        while (fgets(line, sizeof line, f)) {
-            if (line[0] == '[') break;                   /* next section */
-            if (!strncasecmp(line, key, kl) && line[kl] == '=') {
-                char *v = line + kl + 1, *nl = strpbrk(v, "\r\n"); if (nl) *nl = 0;
-                static char out[512]; strncpy(out, v, sizeof out - 1); val = out; break;
+    const char *sec = ASTR(0), *key = ASTR(1), *val = ASTR(2) ? ASTR(2) : "";
+    char *buf = ASTR(3), *text = ini_read(ASTR(5));
+    uint32_t size = buf ? A32(4) : 0, n = 0;
+    size_t len = strlen(val);
+    ini_line l;
+    if (sec && key) {
+        if (ini_find(text, sec, key, &l)) {
+            val = l.val, len = (size_t)(l.val_end - l.val);
+            if (len > 1 && (val[0] == '"' || val[0] == '\'') && val[len - 1] == val[0]) val++, len -= 2;
+        }
+        if (size) n = len < size ? (uint32_t)len : size - 1, memmove(buf, val, n), buf[n] = 0;
+    } else if (size > 1) {                               /* every section's name, or the section's keys: a NUL after each and one more */
+        const char *p = text;
+        for (int in = !sec; ini_next(&p, &l) && n < size - 2; ) {
+            if (sec && l.kind == '[') { if (in) break; in = ini_is(&l, sec); }
+            else if (in && l.kind == (sec ? '=' : '[')) {
+                len = (size_t)(l.name_end - l.name);
+                if (len > size - 2 - n) len = size - 2 - n;
+                memcpy(buf + n, l.name, len), n += (uint32_t)len, buf[n++] = 0;
             }
         }
+        if (!n) buf[n++] = 0;
+        buf[n] = 0;
+        n = buf[0] ? n : 0;
     }
-    if (f) fclose(f);
-    if (buf && size) { strncpy(buf, val, size - 1); buf[size - 1] = 0; }
-    RET(buf ? (uint32_t)strlen(buf) : 0u, 6);
+    free(text);
+    RET(n, 6);
 }
 static void k_GetPrivateProfileIntA(void) {              /* (sec,key,def,file) */
-    char buf[64] = "", def[16];
-    snprintf(def, sizeof def, "%d", (int)A32(2));
-    const char *sec = ASTR(0), *key = ASTR(1), *file = ASTR(3);
-    FILE *f = ini_open(file, "r"); char line[512]; int got = 0;
-    if (f && sec && key && ini_find_section(f, sec)) {
-        size_t kl = strlen(key);
-        while (fgets(line, sizeof line, f)) {
-            if (line[0] == '[') break;
-            if (!strncasecmp(line, key, kl) && line[kl] == '=') { strncpy(buf, line + kl + 1, 63); got = 1; break; }
-        }
-    }
-    if (f) fclose(f);
-    RET((uint32_t)atoi(got ? buf : def), 4);
+    const char *sec = ASTR(0), *key = ASTR(1);
+    char *text = ini_read(ASTR(3));
+    uint32_t r = A32(2);
+    ini_line l;
+    if (sec && key && ini_find(text, sec, key, &l) && l.val < l.val_end) r = (uint32_t)strtol(l.val, NULL, 10);
+    free(text);
+    RET(r, 4);
 }
-/* WritePrivateProfileStringA: append the key under a (possibly new) section;
- * the reader takes the first match. A title that rewrites keys gets the
- * in-place version when it needs it. */
-static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) */
-    const char *sec = ASTR(0), *key = ASTR(1), *val = ASTR(2), *file = ASTR(3);
-    if (file && sec && key) {
-        FILE *f = ini_open(file, "a");
-        if (f) { fprintf(f, "[%s]\n%s=%s\n", sec, key, val ? val : ""); fclose(f); }
+static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file): no value, the key goes; no key, the section */
+    const char *sec = ASTR(0), *key = ASTR(1), *val = key ? ASTR(2) : NULL, *file = ASTR(3);
+    char path[1024], tmp[1100];
+    ini_line l;
+    int in = 0, done = 0;
+    if (!file || !sec) RET(0, 4);
+    hle_host_path_for_write(file, path, sizeof path, 1);
+    char *text = ini_load(path);
+    const char *from = text + strlen(text), *to = from;  /* what goes, or where the new line comes in */
+    for (const char *p = text; ini_next(&p, &l); ) {
+        if (l.kind == '[') {
+            if (in) break;
+            if ((in = ini_is(&l, sec))) from = key ? p : l.start, to = p;
+        }
+        else if (in && !key) to = p;
+        else if (in && l.kind == '=' && ini_is(&l, key)) { from = l.start, to = p; break; }
+        else if (in && l.s < l.e) from = to = p;
     }
-    RET(1, 4);
+    if (in && key && !val && !(from < to)) in = 0;       /* no such key: nothing to take out */
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        fwrite(text, 1, (size_t)(from - text), f);
+        if (val) {
+            if (from > text && from[-1] != '\n') fputs("\r\n", f);
+            if (!in) fprintf(f, "[%s]\r\n", sec);
+            fprintf(f, "%s=%s\r\n", key, val);
+        }
+        fputs(to, f);
+        done = !ferror(f);
+        done = fclose(f) == 0 && done && rename(tmp, path) == 0;
+        hle_path_changed();
+    }
+    free(text);
+    if (!done) hle_set_last_error(errno_to_win(errno));
+    RET(done, 4);
 }
 
 /* ---- the Win16 _l* file family (an HFILE is our file HANDLE) ---- */

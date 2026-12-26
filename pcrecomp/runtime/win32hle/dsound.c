@@ -421,7 +421,30 @@ static void b_Lock(void) {                               /* (this, offset, bytes
     if (A32(6)) MEM32(A32(6)) = n - n1;
     RET(DS_OK, 8);
 }
-static void b_Unlock(void) { RET(DS_OK, 5); }            /* (this, p1, n1, p2, n2): the memory is the buffer */
+/* HLE_DSRECORD=PREFIX: what the game writes to each sound buffer, as raw
+ * samples in PREFIX<n>.pcm, taken at Unlock: to hold against a recording of
+ * the same writes on Windows, which volume and other sounds are not part of. */
+static void record(uint32_t self) {
+    static const char *prefix;
+    static int asked;
+    static struct { uint32_t self; FILE *f; } rec[32];
+    if (!asked) asked = 1, prefix = getenv("HLE_DSRECORD");
+    if (!prefix) return;
+    dsbuf *b = buf_of(self);
+    int i = 0;
+    while (i < 31 && rec[i].self && rec[i].self != self) i++;
+    if (!rec[i].self && b) {
+        char file[1100];
+        snprintf(file, sizeof file, "%s%d.pcm", prefix, i);
+        rec[i].self = self, rec[i].f = fopen(file, "wb");
+        fprintf(stderr, "[dsound] %s: %d Hz, %d channels, %d bits\n", file, b->rate, b->channels, b->bits);
+    }
+    if (rec[i].self != self || !rec[i].f) return;
+    if (A32(1) && A32(2)) fwrite(APTR(1), 1, A32(2), rec[i].f);
+    if (A32(3) && A32(4)) fwrite(APTR(3), 1, A32(4), rec[i].f);
+    fflush(rec[i].f);
+}
+static void b_Unlock(void) { record(A32(0)); RET(DS_OK, 5); }   /* (this, p1, n1, p2, n2): the memory is the buffer */
 static void b_Play(void) {                               /* (this, reserved, priority, flags) */
     dsbuf *b = buf_of(A32(0));
     if (!b) RET(DSERR_INVALIDPARAM, 4);

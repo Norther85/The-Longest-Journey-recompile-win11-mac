@@ -273,8 +273,8 @@ int hle_load_string(uint32_t hmod, uint32_t id, char *buf, int n) {
     for (uint32_t k = 0; k < id % 16; k++) p += 2 + 2u * MEM16(p);
     int len = MEM16(p), k = 0;
     for (; k < len && k < n - 1; k++) {
-        uint16_t c = MEM16(p + 2 + 2u * (uint32_t)k);
-        buf[k] = (char)(c < 256 ? c : '?');
+        int c = hle_wide_to_char(hle_code_page, MEM16(p + 2 + 2u * (uint32_t)k));
+        buf[k] = (char)(c < 0 ? '?' : c);
     }
     buf[k] = 0;
     return k;

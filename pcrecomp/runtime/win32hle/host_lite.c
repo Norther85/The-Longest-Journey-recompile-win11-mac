@@ -83,8 +83,8 @@ void hle_fatal(const char *fmt, ...) {
  * browser's worker it returns at once, so the thread took the lock straight
  * back and a timer thread never ran (the game then waited forever for a tick
  * it never got). There, a short sleep instead. */
-#ifdef __EMSCRIPTEN__
 #include <unistd.h>
+#ifdef __EMSCRIPTEN__
 #define HLE_SPIN()  usleep(50)
 #define HLE_SPINS   200
 #else
@@ -206,6 +206,12 @@ void mach_leave(void) {
     }
 }
 
+/* A host with guest C++ exceptions leaves hle_call_guest by longjmp when a
+ * throw crosses a callback. It notes the depth where it will land, and drops
+ * there the claims taken since (the machine stays with the thread). */
+int  hle_mach_depth(void) { return g_ms.depth; }
+void hle_mach_unwind(int depth) { if (depth > 0 && depth < g_ms.depth) g_ms.depth = depth; }
+
 /* Give the machine up around a wait (a Sleep, an event, a contended critical
  * section). The registers go with it; nothing between begin and end may touch
  * the register file or guest-shared host state. */
@@ -225,6 +231,11 @@ void hle_block_end(void) {
     if (!g_ms.depth) return;
     hand_wait(g_block_gen);
     mach_take();
+    while (hle_thread_suspended()) {          /* SuspendThread: this is where the thread stops */
+        pthread_mutex_unlock(&g_mach);
+        usleep(1000);
+        mach_take();
+    }
     regs_load(&g_ms.r);
 }
 
@@ -253,7 +264,9 @@ recomp_func_t recomp_lookup(uint32_t va) {
     }
     return NULL;
 }
-recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
+/* A host may define its own, to put a function of its own in the place of a
+ * lifted one that is called through a pointer. */
+__attribute__((weak)) recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
 
 /* --------------------------------------------------------- shim registry
  * Each shim gets a synthetic VA in a reserved range that no real image uses. */

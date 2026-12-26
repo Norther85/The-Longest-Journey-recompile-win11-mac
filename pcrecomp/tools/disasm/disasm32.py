@@ -1238,14 +1238,15 @@ def eh_entries(read, code_start, code_end):
     1,933 of 2,220 "starts inside another function" were exactly this.
 
     Found by shape: B8 imm32 E9 rel32 whose immediate points at a FuncInfo
-    magic (0x19930520-0x19930522). Returns the stubs and funclets.
+    magic (0x19930520-0x19930522), or EB rel8 where stubs share one jump
+    (MFC42). Returns the stubs and funclets.
     """
     text = read(code_start, code_end - code_start) or b""
     def dword(va):
         raw = read(va, 4)
         return int.from_bytes(raw, "little") if raw and len(raw) == 4 else 0
     out = set()
-    for m in re.finditer(rb"\xB8(.{4})\xE9", text, re.S):
+    for m in re.finditer(rb"\xB8(.{4})[\xE9\xEB]", text, re.S):
         fi = int.from_bytes(m.group(1), "little")
         if dword(fi) not in (0x19930520, 0x19930521, 0x19930522):
             continue

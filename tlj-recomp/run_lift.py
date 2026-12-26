@@ -17,6 +17,7 @@ import re
 import shutil
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 # PCRECOMP picks another toolkit checkout, the same knob CMakeLists.txt has:
@@ -174,9 +175,9 @@ def lift_module(name, split):
             fname = 'sub_%08X' % addr
             seeds = set()
             while True:   # walk again with the arms of every table the body reaches
-                reached, behind, called = set(), set(), set()
+                reached, behind, called, far = set(), set(), set(), set()
                 end, clean = true_extent(md, code, cs, addr, min(addr + EXTENT_REACH, ce), starts,
-                                         reached=reached, behind=behind, called=called, seeds=sorted(seeds))
+                                         reached=reached, behind=behind, called=called, seeds=sorted(seeds), far=far)
                 more = {a for site, arms in tables.items() if site in reached for a in arms} - seeds
                 more = {a for a in more if addr < a < min(addr + EXTENT_REACH, ce)}
                 if not more:
@@ -185,9 +186,11 @@ def lift_module(name, split):
             for r in eh_at.get(addr, ()):  # noqa: E501
                 if cs <= r < ce:
                     e2, _ = true_extent(md, code, cs, r, min(r + EXTENT_REACH, ce), starts,
-                                        reached=reached, behind=behind, called=called)
+                                        reached=reached, behind=behind, called=called, far=far)
                     end = max(end, e2)
-            outside |= {t for t in behind if t not in reached} | called
+            # far: MFC42's blocks are sorted by use, so a function's rare ones
+            # can be further off than one body's walk goes.
+            outside |= {t for t in behind | far if t not in reached} | called
             dirty += not clean
             try:
                 lo = min(reached) if reached else addr
@@ -284,8 +287,10 @@ def main():
     stats_path = os.path.join(WORK, 'lift_stats.json')
     stats = json.load(open(stats_path)) if os.path.exists(stats_path) else {}
     os.makedirs(OUT, exist_ok=True)
-    for name in args.modules or MODULES:
-        stats[name] = lift_module(name, args.split)
+    names = args.modules or list(MODULES)
+    # A process for each module: each writes only its own files.
+    with ProcessPoolExecutor(min(len(names), max(1, (os.cpu_count() or 2) // 2))) as ex:
+        stats.update(zip(names, ex.map(lift_module, names, [args.split] * len(names))))
     json.dump(stats, open(stats_path, 'w'), indent=1)
     # The dispatch covers every module (a relift of one must keep the others),
     # except for a suffixed table, which is over just the modules named.

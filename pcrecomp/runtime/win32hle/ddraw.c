@@ -43,6 +43,7 @@
 #define DDSD_WIDTH       0x00000004u
 #define DDSD_PITCH       0x00000008u
 #define DDSD_BACKBUFFERCOUNT 0x00000020u
+#define DDSD_ZBUFFERBITDEPTH 0x00000040u
 #define DDSD_LPSURFACE   0x00000800u
 #define DDSD_PIXELFORMAT 0x00001000u
 #define DDSD_CKSRCBLT    0x00010000u
@@ -240,11 +241,15 @@ static void dd_CreateSurface(void) {                     /* (this, &DDSURFACEDES
     int primary = (caps & DDSCAPS_PRIMARYSURFACE) != 0;
     int w = primary ? g_mode_w : (int)MEM32(d + 12), h = primary ? g_mode_h : (int)MEM32(d + 8);
     int bpp = !primary && (fl & DDSD_PIXELFORMAT) ? (int)MEM32(d + 72 + 12) : g_mode_bpp;
+    /* Up to DirectX 5 a z-buffer's depth has a field of its own. */
+    if ((fl & DDSD_ZBUFFERBITDEPTH) && (caps & DDSCAPS_ZBUFFER)) bpp = (int)MEM32(d + 24);
+    int sysmem = (caps & DDSCAPS_SYSTEMMEMORY) != 0;
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { fprintf(stderr, "[ddraw] CreateSurface %dx%d: no\n", w, h); RET(DDERR_INVALIDPARAMS, 4); }
     caps = (caps & ~(DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM)) | DDSCAPS_SYSTEMMEMORY;
     if (!primary && !(caps & 0x1000u)) caps |= DDSCAPS_OFFSCREENPLAIN;
     uint32_t o = new_surface(w, h, bpp, primary ? caps | DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER : caps, primary);
     surf_t *s = S(o);
+    s->sysmem = sysmem;
     if (!primary && (fl & DDSD_PIXELFORMAT)) {            /* keep the format asked for */
         uint32_t pf = d + 72;
         s->pf_flags = MEM32(pf + 4);

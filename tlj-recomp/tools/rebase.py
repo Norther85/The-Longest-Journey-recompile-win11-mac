@@ -23,8 +23,13 @@ ROOT = os.path.dirname(HERE)
 LANG = os.environ.get('TLJ_LANG', 'en')
 if LANG not in ('en', 'pl'):
     sys.exit('TLJ_LANG: en or pl, not ' + LANG)
-WORK = os.path.join(ROOT, 'work') if LANG == 'en' else os.path.join(ROOT, 'work', LANG)
-GEN = os.path.join(ROOT, 'src', 'recomp', 'gen' if LANG == 'en' else 'gen-' + LANG)
+# The Mac's build has one more module (below), so everything generated for it goes
+# beside the Windows build's, not over it: both can use one folder. TLJ_OUT puts
+# it all somewhere else, on a faster disk for one.
+MAC = os.name != 'nt'
+OUT = os.environ.get('TLJ_OUT') or ROOT
+WORK = os.path.join(OUT, 'work-mac' if MAC else 'work', *([] if LANG == 'en' else [LANG]))
+GEN = os.path.join(OUT, 'src', 'recomp', 'gen' + ('-mac' if MAC else '') + ('' if LANG == 'en' else '-' + LANG))
 GAME = os.path.join(ROOT, 'game' if LANG == 'en' else 'game-' + LANG)
 SEEDS = os.path.join(HERE, 'seeds') if LANG == 'en' else os.path.join(HERE, 'seeds', LANG)
 
@@ -53,6 +58,11 @@ if LANG == 'pl':     # the GOG release with "(polish)" in the installer's name, 
         's_module.dll':  '583152c94ca3810d1c4db732ca0dc1312ae9f5a6e59217726c77bf9412c02f7f',
         'l_module.dll':  '291b8ab98bdfbde0a2914378f45c24afa1a582771fa6089df03f3d19b3017a51',
     }
+# Windows has an MFC42 of its own to load; elsewhere the game's copy is lifted with
+# the rest, at its linked base. Both languages ship the same file.
+if MAC:
+    MODULES['mfc42.dll'] = 0x6C230000
+    KNOWN['mfc42.dll'] = '42869d1f8e2da2ba9de236028ec80a4bfa20dbd886eacd1bb3531e49840b5b50'
 # Byte patches applied to the images, before lifting: (module, VA, the
 # original bytes, the new ones). Each is checked against the original.
 PATCHES = []

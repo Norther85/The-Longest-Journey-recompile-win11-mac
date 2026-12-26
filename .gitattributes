@@ -1,0 +1,2 @@
+# macOS cannot run a script with Windows line ends, and a checkout on a PC would give it those.
+*.command text eol=lf

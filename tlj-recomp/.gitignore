@@ -32,7 +32,10 @@ game-pl
 # catalogs, the lifted C and every other analysis of them.
 src/recomp/gen/
 src/recomp/gen-pl/
+src/recomp/gen-mac/
+src/recomp/gen-mac-pl/
 work/
+work-mac/
 
 # Recordings and logs of runs
 *.log

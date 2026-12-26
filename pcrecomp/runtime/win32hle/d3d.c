@@ -1,10 +1,12 @@
 /*
  * d3d.c - Direct3D as DirectX 6 has it (IDirect3D3, IDirect3DDevice3 and
- * their viewports, materials, textures and vertex buffers), drawn in
- * software by d3d_raster.c into the DirectDraw surfaces of ddraw.c.
+ * their viewports, materials, textures and vertex buffers), and as DirectX 5
+ * has it (IDirect3D2, IDirect3DDevice2), drawn in software by d3d_raster.c
+ * into the DirectDraw surfaces of ddraw.c.
  *
  * One device is offered, a "HAL" with hardware rasterisation as a 1999 game
- * expects to find, and texture formats 565, 1555, 4444 and 8888. Vertices
+ * expects to find, and texture formats 565, 1555, 4444 and 8888 (DirectX 5:
+ * also the software device, and 8-bit textures with a palette). Vertices
  * come pre-transformed (D3DFVF_XYZRHW) or not (D3DFVF_XYZ: world, view and
  * projection applied here, without lighting); triangles go to the
  * rasteriser in screen space.
@@ -27,11 +29,16 @@
 #define D3DERR_NOTFOUND     0x887602A0u   /* DDERR_NOTFOUND */
 
 static int g_trace = -1;
-static int trace(void) { if (g_trace < 0) g_trace = getenv("HLE_D3DTRACE") != NULL; return g_trace; }
+static int trace(void) {                                 /* HLE_D3DTRACE=2: a line for every primitive too */
+    if (g_trace < 0) { const char *e = getenv("HLE_D3DTRACE"); g_trace = !e ? 0 : atoi(e) > 1 ? atoi(e) : 1; }
+    return g_trace;
+}
 #define T(...) do { if (trace()) fprintf(stderr, "[d3d] " __VA_ARGS__); } while (0)
 
 static uint32_t g_vt_d3d, g_vt_dev, g_vt_vp, g_vt_tex, g_vt_mat, g_vt_vb, g_vt_light;
+static uint32_t g_vt_d3d2, g_vt_dev2;                    /* DirectX 5's */
 static uint32_t g_d3d;                                   /* the one IDirect3D3 */
+static uint32_t g_d3d2;                                  /* the one IDirect3D2 */
 
 /* The renderer: a GPU's (d3d_gpu.h), else the software rasteriser. */
 const d3d_gpu_t *hle_d3d_gpu;
@@ -54,6 +61,7 @@ typedef struct {
     uint32_t viewport;                                   /* current IDirect3DViewport3 */
     float world[16], view[16], proj[16];
     int scene;
+    int dx5;                                             /* an IDirect3DDevice2 */
     uint32_t prims, tris;
 } d3ddev_t;
 typedef struct {
@@ -189,20 +197,24 @@ static void dev_reset(d3ddev_t *d) {
     }
     identity(d->world), identity(d->view), identity(d->proj);
 }
-static void d3_CreateDevice(void) {                      /* (this, guid, surface, &device, outer) */
+static uint32_t new_device(uint32_t vt, uint32_t target, int dx5) {
     d3ddev_t *d = (d3ddev_t *)hle_alloc(sizeof *d);
     dev_reset(d);
-    d->target = A32(2);
-    if (A32(2)) MEM32(A32(2) + 4)++;
-    surf_t *t = hle_dd_surf(A32(2));
+    d->target = target, d->dx5 = dx5;
+    if (target) MEM32(target + 4)++;
+    surf_t *t = hle_dd_surf(target);
     if (t && !t->zbuf) d->rs[7] = 0;
-    uint32_t o = new_obj(g_vt_dev, hle_va(d));
+    uint32_t o = new_obj(vt, hle_va(d));
     d->self = o;
     if (!hle_d3d_gpu) hle_dd_access_hook = d3d_raster_flush;   /* DirectDraw touching any surface: draw what is queued first */
-    T("CreateDevice on 0x%08X (%dx%d, z-buffer %s) -> 0x%08X\n", A32(2), t ? t->w : 0, t ? t->h : 0,
+    T("CreateDevice on 0x%08X (%dx%d, z-buffer %s) -> 0x%08X\n", target, t ? t->w : 0, t ? t->h : 0,
       t && t->zbuf ? "yes" : "no", o);
-    fprintf(stderr, "[d3d] CreateDevice %dx%d%s\n", t ? t->w : 0, t ? t->h : 0, t && t->zbuf ? " with a z-buffer" : "");
-    MEM32(A32(3)) = o;
+    fprintf(stderr, "[d3d] CreateDevice %dx%d%s%s\n", t ? t->w : 0, t ? t->h : 0, t && t->zbuf ? " with a z-buffer" : "",
+            dx5 ? " (DirectX 5)" : "");
+    return o;
+}
+static void d3_CreateDevice(void) {                      /* (this, guid, surface, &device, outer) */
+    MEM32(A32(3)) = new_device(g_vt_dev, A32(2), 0);
     RET(D3D_OK, 5);
 }
 static void d3_CreateViewport(void) {                    /* (this, &vp, outer) */
@@ -335,7 +347,6 @@ static void ok1(void) { RET(D3D_OK, 1); }
 static void ok2(void) { RET(D3D_OK, 2); }
 static void ok3(void) { RET(D3D_OK, 3); }
 static void ok4(void) { RET(D3D_OK, 4); }
-static void ok5(void) { RET(D3D_OK, 5); }
 
 /* ---- viewports ---- */
 static void vp_Release(void) {
@@ -383,6 +394,7 @@ static void clear(vp_t *v, uint32_t nrects, uint32_t rects, uint32_t flags, uint
         int l = v->x, tp = v->y, r = v->x + v->w, b = v->y + v->h;
         if (nrects && rects) l = (int)MEM32(rects + 16 * i), tp = (int)MEM32(rects + 16 * i + 4),
                              r = (int)MEM32(rects + 16 * i + 8), b = (int)MEM32(rects + 16 * i + 12);
+        if (trace() > 1) fprintf(stderr, "[d3d] clear %u in %d,%d-%d,%d, color %08X z %.5f\n", flags, l, tp, r, b, argb, z);
         if (l < 0) l = 0;
         if (tp < 0) tp = 0;
         if (r > t->w) r = t->w;
@@ -487,7 +499,12 @@ static void dv_EndScene(void) {
     if (t && !hle_d3d_gpu) hle_dd_mark(t);
     RET(D3D_OK, 1);
 }
-static void dv_GetDirect3D(void) { MEM32(A32(1)) = g_d3d; MEM32(g_d3d + 4)++; RET(D3D_OK, 2); }
+static void dv_GetDirect3D(void) {
+    uint32_t o = DEV(A32(0))->dx5 ? g_d3d2 : g_d3d;
+    MEM32(A32(1)) = o;
+    MEM32(o + 4)++;
+    RET(D3D_OK, 2);
+}
 static void dv_SetCurrentViewport(void) { DEV(A32(0))->viewport = A32(1); if (A32(1)) VP(A32(1))->device = A32(0); RET(D3D_OK, 2); }
 static void dv_GetCurrentViewport(void) {
     uint32_t v = DEV(A32(0))->viewport;
@@ -519,6 +536,8 @@ static void dv_SetRenderState(void) {
         case 8: t[1] = 7, t[2] = 2, t[3] = 0, t[4] = 3, t[6] = 0; break;       /* ADD */
         }
     }
+    if (s == 3 || s == 44) d->tss[0][13] = v;            /* TEXTUREADDRESS, TEXTUREADDRESSU, TEXTUREADDRESSV */
+    if (s == 3 || s == 45) d->tss[0][14] = v;
     RET(D3D_OK, 3);
 }
 static void dv_GetLightState(void) { MEM32(A32(2)) = 0; RET(D3D_OK, 3); }
@@ -611,6 +630,20 @@ static void state_of(d3ddev_t *d, rstate_t *st) {
     if (st->tex && (st->tex->w <= 0 || st->tex->h <= 0 || !st->tex->px)) st->tex = NULL;
     d3d_raster_prepare(st);
 }
+/* A point through a matrix, and from there to the screen: x, y, z and 1/w. */
+static void through(const float *m, const float *p, float c[4]) {
+    for (int j = 0; j < 4; j++) c[j] = p[0] * m[j] + p[1] * m[4 + j] + p[2] * m[8 + j] + m[12 + j];
+}
+static void on_screen(const vp_t *v, const float c[4], float o[4]) {
+    float vx = v ? (float)v->x : 0, vy = v ? (float)v->y : 0, vw = v ? (float)v->w : 640, vh = v ? (float)v->h : 480;
+    float cx = v ? v->cx : -1, cy = v ? v->cy : 1, cw = v ? v->cw : 2, ch = v ? v->ch : 2;
+    float minz = v ? v->minz : 0, maxz = v ? v->maxz : 1, rhw = 1.0f / c[3];
+    float nx = c[0] * rhw, ny = c[1] * rhw, nz = c[2] * rhw;
+    o[0] = vx + (nx - cx) / cw * vw;
+    o[1] = vy + (cy - ny) / ch * vh;
+    o[2] = minz + nz * (maxz - minz);
+    o[3] = rhw;
+}
 /* One vertex of any FVF to screen space. 0 if it is behind the eye. */
 static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p, rvert_t *o) {
     float x, y, z, rhw;
@@ -619,18 +652,11 @@ static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p,
     if ((fvf & 0x00E) == 0x004) {                        /* XYZRHW: screen space already */
         x = f[0], y = f[1], z = f[2], rhw = f[3], off = 16;
     } else {
-        float in[4] = { f[0], f[1], f[2], 1 }, c[4];
-        for (int j = 0; j < 4; j++) c[j] = in[0] * mvp[j] + in[1] * mvp[4 + j] + in[2] * mvp[8 + j] + in[3] * mvp[12 + j];
+        float c[4], s[4];
+        through(mvp, f, c);
         if (c[3] <= 1e-6f) return 0;
-        vp_t *v = d->viewport ? VP(d->viewport) : NULL;
-        float vx = v ? (float)v->x : 0, vy = v ? (float)v->y : 0, vw = v ? (float)v->w : 640, vh = v ? (float)v->h : 480;
-        float cx = v ? v->cx : -1, cy = v ? v->cy : 1, cw = v ? v->cw : 2, ch = v ? v->ch : 2;
-        float minz = v ? v->minz : 0, maxz = v ? v->maxz : 1;
-        rhw = 1.0f / c[3];
-        float nx = c[0] * rhw, ny = c[1] * rhw, nz = c[2] * rhw;
-        x = vx + (nx - cx) / cw * vw;
-        y = vy + (cy - ny) / ch * vh;
-        z = minz + nz * (maxz - minz);
+        on_screen(d->viewport ? VP(d->viewport) : NULL, c, s);
+        x = s[0], y = s[1], z = s[2], rhw = s[3];
         off = fvf_size(fvf & 0x00E);
     }
     if (fvf & 0x010) off += 12;
@@ -648,6 +674,55 @@ static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p,
     o->u = u, o->v = vv;
     return 1;
 }
+/* (this, count, &data, flags, &offscreen): where vertices land on the screen,
+ * without drawing them. A game asks it for the rectangle a character covers,
+ * to clear or redraw no more than that; answered with "ok" and nothing
+ * written, the rectangle is empty and the depth buffer is never cleared.
+ * D3DTRANSFORMDATA: +4 the vertices (x y z first), +8 their stride; +0xC and
+ * +0x10 the answers (sx sy sz rhw) and their stride; +0x14 clip flags and the
+ * x y z before the division, for D3DTRANSFORM_CLIPPED (1) only; +0x1C the
+ * flags every vertex has, +0x20 those that any has; +0x24 the rectangle
+ * around the vertices that are not clipped. */
+static void vp_TransformVertices(void) {
+    vp_t *v = VP(A32(0));
+    uint32_t n = A32(1), t = A32(2), clip = A32(3) & 1;
+    d3ddev_t *d = v->device ? DEV(v->device) : NULL;
+    if (!d || !t || MEM32(t) != 0x34 || !(A32(3) & 3)) RET(DDERR_INVALIDPARAMS, 5);
+    float vm[16], mvp[16], box[4] = { 1e6f, 1e6f, -1e6f, -1e6f };
+    mul(d->world, d->view, vm);
+    mul(vm, d->proj, mvp);
+    uint32_t in = MEM32(t + 4), out = MEM32(t + 12), hom = MEM32(t + 20), all = 0x3F, any = 0, seen = 0;
+    for (uint32_t i = 0; i < n; i++, in += MEM32(t + 8), out += MEM32(t + 16)) {
+        float c[4], s[4];
+        uint32_t f = 0;
+        through(mvp, (const float *)hle_ptr(in), c);
+        if (clip) {                                      /* D3DCLIP_LEFT RIGHT TOP BOTTOM FRONT BACK */
+            if (c[0] < v->cx * c[3]) f |= 0x01;
+            if (c[0] > (v->cx + v->cw) * c[3]) f |= 0x02;
+            if (c[1] > v->cy * c[3]) f |= 0x04;
+            if (c[1] < (v->cy - v->ch) * c[3]) f |= 0x08;
+            if (c[2] < 0) f |= 0x10;
+            if (c[2] > c[3]) f |= 0x20;
+            if (hom) MEM32(hom + 16 * i) = f, memcpy(hle_ptr(hom + 16 * i + 4), c, 12);
+        }
+        all &= f, any |= f;
+        if (f) continue;                                 /* off the screen: no place on it */
+        on_screen(v, c, s);
+        if (out) memcpy(hle_ptr(out), s, 16);
+        box[0] = fminf(box[0], s[0]), box[1] = fminf(box[1], s[1]);
+        box[2] = fmaxf(box[2], s[0]), box[3] = fmaxf(box[3], s[1]);
+        seen++;
+    }
+    if (!n) all = 0;
+    MEM32(t + 0x1C) = all, MEM32(t + 0x20) = any;
+    if (seen)
+        for (int k = 0; k < 4; k++) {
+            float e = k < 2 ? floorf(box[k]) : ceilf(box[k]);
+            MEM32(t + 0x24 + 4 * (uint32_t)k) = (uint32_t)(int32_t)(e < -1e6f ? -1e6f : e > 1e6f ? 1e6f : e);
+        }
+    if (A32(4)) MEM32(A32(4)) = all;                     /* every vertex beyond one same edge: nothing to draw */
+    RET(D3D_OK, 5);
+}
 /* Draw `count` vertices (or `nidx` of them through 16-bit indices) as a
  * primitive type: 1 points, 2 lines, 3 a strip of lines, 4 triangles, 5 a
  * strip, 6 a fan. */
@@ -662,6 +737,22 @@ static void draw(d3ddev_t *d, uint32_t type, uint32_t fvf, const uint8_t *verts,
     mul(d->world, d->view, vm);
     mul(vm, d->proj, mvp);
     d->prims++;
+    if (trace() > 1) {
+        const float *f = (const float *)(const void *)(verts + (size_t)stride * (size_t)(idx ? idx[0] : 0));
+        const uint32_t *w = (const uint32_t *)(const void *)f;
+        fprintf(stderr, "[d3d] draw type %u fvf %03X %u of %u, z %d write %d func %d, test %d %d %.0f, blend %d %d %d, key %d, cull %d, flat %d, fog %d, "
+                        "ops %d %d %d %d %d %d, texture %dx%dx%d key %d, first %.2f %.2f %.5f %.5f %08X %08X %.3f %.3f\n", type, fvf, n, nverts,
+                st.zenable, st.zwrite, st.zfunc, st.alphatest, st.alphafunc, st.alpharef, st.blend, st.srcblend, st.dstblend, st.colorkey, st.cull,
+                st.flat, st.fog, st.colorop, st.colorarg1, st.colorarg2, st.alphaop, st.alphaarg1, st.alphaarg2, st.tex ? st.tex->w : 0,
+                st.tex ? st.tex->h : 0, st.tex ? st.tex->bpp : 0, st.tex ? st.tex->ck_src : 0, f[0], f[1], f[2], f[3], w[4], w[5], f[6], f[7]);
+        rvert_t o, lo = { .x = 1e9f, .y = 1e9f, .z = 1e9f }, hi = { .x = -1e9f, .y = -1e9f, .z = -1e9f };
+        for (uint32_t i = 0; i < nverts; i++) {
+            if (!vertex(d, mvp, fvf, verts + (size_t)stride * i, &o)) continue;
+            lo.x = fminf(lo.x, o.x), lo.y = fminf(lo.y, o.y), lo.z = fminf(lo.z, o.z);
+            hi.x = fmaxf(hi.x, o.x), hi.y = fmaxf(hi.y, o.y), hi.z = fmaxf(hi.z, o.z);
+        }
+        fprintf(stderr, "[d3d]      in %.1f,%.1f-%.1f,%.1f z %.6f-%.6f, specular %d\n", lo.x, lo.y, hi.x, hi.y, lo.z, hi.z, st.specular);
+    }
 #define V(i, out) vertex(d, mvp, fvf, verts + (size_t)stride * (size_t)(idx ? idx[i] : (i)), out)
     rvert_t a, b, c;
     switch (type) {
@@ -745,6 +836,109 @@ static void vb_GetVertexBufferDesc(void) {
     RET(D3D_OK, 2);
 }
 
+/* ---- DirectX 5: IDirect3D2 and IDirect3DDevice2 ----
+ * The same device by its older methods. What differs: a software device is
+ * offered beside the HAL; a texture is set by its handle (render state 1),
+ * its blending and filtering by render states too; a texture format comes as
+ * a DDSURFACEDESC; and a vertex is one of three kinds of 32 bytes, D3DVERTEX,
+ * D3DLVERTEX and D3DTLVERTEX, where DirectX 6 has an FVF. Viewports,
+ * materials, lights and textures have the same methods at the same places,
+ * with DirectX 6's own after them, so those serve here too. */
+#define D3DERR_SURFACENOTINVIDMEM 0x887602F5u
+static const uint8_t IID_RGB[16] = { 0x60, 0x5C, 0x66, 0xA4, 0x73, 0x26, 0xCF, 0x11, 0xA3, 0x1A, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56 };
+static uint32_t vertex_type(uint32_t t) {                /* D3DVERTEXTYPE as an FVF */
+    return t == 1 ? 0x112u : t == 2 ? 0x1E2u : t == 3 ? 0x1C4u : 0;
+}
+static void d2_QueryInterface(void) {
+    uint32_t d1 = MEM32(A32(1));
+    if (d1 == 0 || d1 == 0x6AAE1EC1u) { MEM32(A32(2)) = A32(0); MEM32(A32(0) + 4)++; RET(D3D_OK, 3); }
+    MEM32(A32(2)) = 0;
+    RET(E_NOINTERFACE, 3);
+}
+static void d2_EnumDevices(void) {                       /* (this, callback, ctx) */
+    static uint32_t guid[2], name[2];
+    if (!guid[0]) {
+        guid[0] = hle_va(hle_alloc(16)), guid[1] = hle_va(hle_alloc(16));
+        memcpy(hle_ptr(guid[0]), IID_RGB, 16), memcpy(hle_ptr(guid[1]), IID_HAL, 16);
+        name[0] = hle_guest_strdup("RGB Emulation"), name[1] = hle_guest_strdup("Direct3D HAL");
+    }
+    uint32_t mark = hle_scratch_mark(), hal = hle_scratch(252), hel = hle_scratch(252);
+    for (int i = 0; i < 2; i++) {                        /* each with its own half of the pair filled in */
+        MEM32(hal) = MEM32(hel) = 252;
+        put_devdesc(hal, i == 1), put_devdesc(hel, i == 0);
+        uint32_t a[6] = { guid[i], name[i], name[i], hal, hel, A32(2) };
+        T("EnumDevices %s -> 0x%08X\n", i ? "HAL" : "RGB", A32(1));
+        if (!hle_call_guest(A32(1), 6, a)) break;        /* D3DENUMRET_CANCEL */
+    }
+    hle_scratch_release(mark);
+    RET(D3D_OK, 3);
+}
+static void d2_FindDevice(void) {                        /* (this, search, result): descriptions of the caller's size */
+    uint32_t r = A32(2), n = r && MEM32(r) > 20 ? (MEM32(r) - 20) / 2 : 0;
+    if (n < 172) RET(DDERR_INVALIDPARAMS, 3);
+    memcpy(hle_ptr(r + 4), IID_HAL, 16);
+    MEM32(r + 20) = n, put_devdesc(r + 20, 1);
+    MEM32(r + 20 + n) = n, put_devdesc(r + 20 + n, 0);
+    RET(D3D_OK, 3);
+}
+static void d2_CreateDevice(void) {                      /* (this, guid, surface, &device) */
+    surf_t *t = hle_dd_surf(A32(2));
+    /* A HAL draws into video memory only, and games count on the refusal:
+     * The Longest Journey always asks for the HAL first, and its "use
+     * hardware" setting only decides where the target is. */
+    if (!memcmp(APTR(1), IID_HAL, 16) && t && t->sysmem) {
+        T("CreateDevice: a HAL on a surface in system memory: refused\n");
+        MEM32(A32(3)) = 0;
+        RET(D3DERR_SURFACENOTINVIDMEM, 4);
+    }
+    MEM32(A32(3)) = new_device(g_vt_dev2, A32(2), 1);
+    RET(D3D_OK, 4);
+}
+static void dv2_QueryInterface(void) {
+    uint32_t d1 = MEM32(A32(1));
+    if (d1 == 0 || d1 == 0x93281501u) { MEM32(A32(2)) = A32(0); MEM32(A32(0) + 4)++; RET(D3D_OK, 3); }
+    MEM32(A32(2)) = 0;
+    RET(E_NOINTERFACE, 3);
+}
+static void dv2_SwapTextureHandles(void) {               /* (this, texture, texture): a handle is the object, so swap what they show */
+    tex_t *a = TEX(A32(1)), *b = TEX(A32(2));
+    uint32_t s = a->surface;
+    flush();
+    a->surface = b->surface, b->surface = s;
+    for (int i = 0; i < g_ntex; i++)
+        if (g_tex_obj[i] == A32(1)) g_tex_surf[i] = a->surface; else if (g_tex_obj[i] == A32(2)) g_tex_surf[i] = b->surface;
+    RET(D3D_OK, 3);
+}
+static void dv2_EnumTextureFormats(void) {               /* (this, callback, ctx) */
+    static const uint32_t f[][6] = {
+        { 0x60, 8, 0, 0, 0, 0 },                                         /* 8 bits through a palette */
+        { 0x40, 16, 0xF800, 0x07E0, 0x001F, 0 },                         /* RGB 565 */
+        { 0x41, 16, 0x7C00, 0x03E0, 0x001F, 0x8000 },                   /* ARGB 1555 */
+        { 0x41, 16, 0x0F00, 0x00F0, 0x000F, 0xF000 },                   /* ARGB 4444 */
+        { 0x41, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000u },              /* ARGB 8888 */
+    };
+    uint32_t mark = hle_scratch_mark(), sd = hle_scratch(108);
+    for (int i = 0; i < 5; i++) {
+        memset(hle_ptr(sd), 0, 108);
+        MEM32(sd) = 108, MEM32(sd + 4) = 0x1001;         /* DDSD_CAPS, DDSD_PIXELFORMAT */
+        put_pixfmt(sd + 72, f[i][0], (int)f[i][1], f[i][2], f[i][3], f[i][4], f[i][5]);
+        MEM32(sd + 104) = 0x1000;                        /* DDSCAPS_TEXTURE */
+        uint32_t a[2] = { sd, A32(2) };
+        if (!hle_call_guest(A32(1), 2, a)) break;        /* D3DENUMRET_CANCEL */
+    }
+    hle_scratch_release(mark);
+    RET(D3D_OK, 3);
+}
+static void dv2_Begin(void) { g_imm_type = A32(1), g_imm_fvf = vertex_type(A32(2)), g_imm_n = 0; RET(D3D_OK, 4); }
+static void dv2_DrawPrimitive(void) {                    /* (this, type, vertex type, verts, count, flags) */
+    draw(DEV(A32(0)), A32(1), vertex_type(A32(2)), (const uint8_t *)APTR(3), A32(4), NULL, 0);
+    RET(D3D_OK, 6);
+}
+static void dv2_DrawIndexedPrimitive(void) {             /* (this, type, vertex type, verts, nverts, idx, nidx, flags) */
+    draw(DEV(A32(0)), A32(1), vertex_type(A32(2)), (const uint8_t *)APTR(3), A32(4), (const uint16_t *)APTR(5), A32(6));
+    RET(D3D_OK, 8);
+}
+
 /* ---- the vtables ---- */
 static void vtables(void) {
     if (g_vt_d3d) return;
@@ -791,7 +985,7 @@ static void vtables(void) {
         { "IDirect3DViewport3::QueryInterface", hle_com_QueryInterface }, { "IDirect3DViewport3::AddRef", hle_com_AddRef },
         { "IDirect3DViewport3::Release", vp_Release }, { "IDirect3DViewport3::Initialize", ok2 },
         { "IDirect3DViewport3::GetViewport", vp_GetViewport }, { "IDirect3DViewport3::SetViewport", vp_SetViewport },
-        { "IDirect3DViewport3::TransformVertices", ok5 }, { "IDirect3DViewport3::LightElements", ok3 },
+        { "IDirect3DViewport3::TransformVertices", vp_TransformVertices }, { "IDirect3DViewport3::LightElements", ok3 },
         { "IDirect3DViewport3::SetBackground", vp_SetBackground }, { "IDirect3DViewport3::GetBackground", vp_GetBackground },
         { "IDirect3DViewport3::SetBackgroundDepth", ok2 },
         { "IDirect3DViewport3::GetBackgroundDepth", vp_GetBackgroundDepth },
@@ -819,8 +1013,39 @@ static void vtables(void) {
         { "IDirect3DVertexBuffer::Unlock", ok1 }, { "IDirect3DVertexBuffer::ProcessVertices", ok1 },
         { "IDirect3DVertexBuffer::GetVertexBufferDesc", vb_GetVertexBufferDesc },
         { "IDirect3DVertexBuffer::Optimize", ok3 }, { 0, 0 } };
+    static const win32hle_shim d2[] = {
+        { "IDirect3D2::QueryInterface", d2_QueryInterface }, { "IDirect3D2::AddRef", hle_com_AddRef },
+        { "IDirect3D2::Release", d3_Release }, { "IDirect3D2::EnumDevices", d2_EnumDevices },
+        { "IDirect3D2::CreateLight", d3_CreateLight }, { "IDirect3D2::CreateMaterial", d3_CreateMaterial },
+        { "IDirect3D2::CreateViewport", d3_CreateViewport }, { "IDirect3D2::FindDevice", d2_FindDevice },
+        { "IDirect3D2::CreateDevice", d2_CreateDevice }, { 0, 0 } };
+    static const win32hle_shim v2[] = {
+        { "IDirect3DDevice2::QueryInterface", dv2_QueryInterface }, { "IDirect3DDevice2::AddRef", hle_com_AddRef },
+        { "IDirect3DDevice2::Release", dv_Release }, { "IDirect3DDevice2::GetCaps", dv_GetCaps },
+        { "IDirect3DDevice2::SwapTextureHandles", dv2_SwapTextureHandles },
+        { "IDirect3DDevice2::GetStats", dv_GetStats }, { "IDirect3DDevice2::AddViewport", dv_AddViewport },
+        { "IDirect3DDevice2::DeleteViewport", dv_DeleteViewport }, { "IDirect3DDevice2::NextViewport", dv_NextViewport },
+        { "IDirect3DDevice2::EnumTextureFormats", dv2_EnumTextureFormats },
+        { "IDirect3DDevice2::BeginScene", dv_BeginScene }, { "IDirect3DDevice2::EndScene", dv_EndScene },
+        { "IDirect3DDevice2::GetDirect3D", dv_GetDirect3D },
+        { "IDirect3DDevice2::SetCurrentViewport", dv_SetCurrentViewport },
+        { "IDirect3DDevice2::GetCurrentViewport", dv_GetCurrentViewport },
+        { "IDirect3DDevice2::SetRenderTarget", dv_SetRenderTarget },
+        { "IDirect3DDevice2::GetRenderTarget", dv_GetRenderTarget },
+        { "IDirect3DDevice2::Begin", dv2_Begin }, { "IDirect3DDevice2::BeginIndexed", dv_BeginIndexed },
+        { "IDirect3DDevice2::Vertex", dv_Vertex }, { "IDirect3DDevice2::Index", ok2 },
+        { "IDirect3DDevice2::End", dv_End },
+        { "IDirect3DDevice2::GetRenderState", dv_GetRenderState }, { "IDirect3DDevice2::SetRenderState", dv_SetRenderState },
+        { "IDirect3DDevice2::GetLightState", dv_GetLightState }, { "IDirect3DDevice2::SetLightState", ok3 },
+        { "IDirect3DDevice2::SetTransform", dv_SetTransform }, { "IDirect3DDevice2::GetTransform", dv_GetTransform },
+        { "IDirect3DDevice2::MultiplyTransform", dv_MultiplyTransform },
+        { "IDirect3DDevice2::DrawPrimitive", dv2_DrawPrimitive },
+        { "IDirect3DDevice2::DrawIndexedPrimitive", dv2_DrawIndexedPrimitive },
+        { "IDirect3DDevice2::SetClipStatus", ok2 }, { "IDirect3DDevice2::GetClipStatus", ok2 }, { 0, 0 } };
     g_vt_d3d = hle_com_vtable(d3);
     g_vt_dev = hle_com_vtable(dv);
+    g_vt_d3d2 = hle_com_vtable(d2);
+    g_vt_dev2 = hle_com_vtable(v2);
     g_vt_vp = hle_com_vtable(vp);
     g_vt_tex = hle_com_vtable(tx);
     g_vt_mat = hle_com_vtable(mt);
@@ -828,16 +1053,19 @@ static void vtables(void) {
     g_vt_vb = hle_com_vtable(vb);
     g_d3d = hle_com_new(g_vt_d3d, 12);
     MEM32(g_d3d + 4) = 0;
+    g_d3d2 = hle_com_new(g_vt_d3d2, 12);
+    MEM32(g_d3d2 + 4) = 0;
 }
 
 uint32_t hle_d3d_query(const uint8_t *iid) {
     uint32_t d1;
     memcpy(&d1, iid, 4);
-    if (d1 != 0xBB223240u) return 0;                     /* IDirect3D3 only */
+    if (d1 != 0xBB223240u && d1 != 0x6AAE1EC1u) return 0;   /* IDirect3D3, IDirect3D2 */
     vtables();
-    MEM32(g_d3d + 4)++;
-    T("IDirect3D3 -> 0x%08X\n", g_d3d);
-    return g_d3d;
+    uint32_t o = d1 == 0x6AAE1EC1u ? g_d3d2 : g_d3d;
+    MEM32(o + 4)++;
+    T("IDirect3D%c -> 0x%08X\n", o == g_d3d ? '3' : '2', o);
+    return o;
 }
 uint32_t hle_d3d_surface_query(uint32_t surface, const uint8_t *iid) {
     uint32_t d1;

@@ -21,6 +21,11 @@ function (`push -1; push handler; mov eax, fs:[0]` at entry, how VC6 /O2
 builds most of them) has it at entry esp itself. frame() works out which by
 counting the prologue's pushes, and the runtime matches a landing pad by it.
 
+VC6 built for size has the CRT install it: `mov eax, offset handler; call
+_EH_prolog`, which MFC42 imports. Its handlers' stubs can share one jump
+(`mov eax, offset FuncInfo; jmp short` to the next stub's `jmp`), and its
+blocks are sorted by use, so a funclet's end is found by following its jumps.
+
 __try/__except frames (_except_handler3) are found the same way:
 
     push ebp; mov ebp, esp; push -1; push offset scopetable
@@ -41,6 +46,8 @@ FUNCLET_WINDOW = 0x800   # bytes of a catch funclet scanned for its returns
 # __SEH_prolog: push handler (5 bytes, any); mov eax, fs:[0]; push eax; mov eax, [esp+10h];
 # mov [esp+10h], ebp; lea ebp, [esp+10h] (disasm32.seh_entries looks for the same)
 SEH_PROLOG = bytes.fromhex('6800000000' '64a100000000' '50' '8b442410' '896c2410' '8d6c2410')
+# _EH_prolog: push -1; push eax; mov eax, fs:[0]; push eax; ... (the CRT's, linked in)
+EH_PROLOG = bytes.fromhex('6aff' '50' '64a100000000')
 STUB_WINDOW = 40         # bytes of a handler stub searched for its FuncInfo
 
 
@@ -50,7 +57,7 @@ def funcinfo(read, handler):
     VC8 and later (so the mov is searched for in its first bytes)."""
     h = read(handler, STUB_WINDOW + 7) or b''
     for k in range(min(len(h) - 6, STUB_WINDOW)):
-        if h[k] == 0xB8 and (h[k + 5] == 0xE9 or h[k + 5:k + 7] == bytes((0xFF, 0x25))):
+        if h[k] == 0xB8 and (h[k + 5] in (0xE9, 0xEB) or h[k + 5:k + 7] == bytes((0xFF, 0x25))):
             fi = struct.unpack_from('<I', h, k + 1)[0]
             m = read(fi, 4)
             if m and len(m) == 4 and struct.unpack('<I', m)[0] in EH_MAGICS:
@@ -70,17 +77,30 @@ def catch_funclets(read, fi):
 
 
 def funclet_returns(md, read, va):
-    """Addresses a catch funclet returns (`mov eax, imm32` just before `ret`)."""
-    code = read(va, FUNCLET_WINDOW) or b''
-    out, prev = set(), None
-    for ins in md.disasm(code, va):
-        if ins.mnemonic == 'ret' and prev is not None:
-            out.add(prev)
-        prev = None
-        if ins.mnemonic == 'mov' and ins.op_str.startswith('eax, 0x'):
-            prev = int(ins.op_str[5:], 16)
-        if ins.mnemonic == 'int3':
-            break
+    """Addresses a catch funclet returns (`mov eax, imm32` just before `ret`).
+    Its jumps are followed, with what eax holds: a funclet can end in another
+    one's `mov eax, imm32; ret`, or in a `ret` it shares."""
+    out, seen, work = set(), set(), [(va, None)]
+    while work and len(seen) < 2 * FUNCLET_WINDOW:
+        at, prev = work.pop()
+        for ins in md.disasm(read(at, FUNCLET_WINDOW) or b'', at):
+            if (ins.address, prev) in seen:
+                break
+            seen.add((ins.address, prev))
+            m, target = ins.mnemonic, _int(ins.op_str)
+            if m == 'ret' and prev is not None:
+                out.add(prev)
+            if m in ('ret', 'int3'):
+                break
+            if m.startswith('j'):
+                if target is not None:
+                    work.append((target, prev))
+                if m == 'jmp':
+                    break
+                continue
+            prev = None
+            if m == 'mov' and ins.op_str.startswith('eax, 0x'):
+                prev = int(ins.op_str[5:], 16)
     return out
 
 
@@ -150,6 +170,20 @@ def frame(md, read, insns):
         handler, tgt = _int(insns[1].op_str[5:]), _int(insns[2].op_str)
         if handler is not None and tgt is not None and \
                 (read(tgt, 8) or b'') == bytes.fromhex('5064ff3500000000'):
+            fi = funcinfo(read, handler)
+            if fi is not None:
+                out = set()
+                for f in catch_funclets(read, fi):
+                    out |= funclet_returns(md, read, f)
+                return out, 4
+    # `mov eax, handler; call _EH_prolog`: the CRT's helper builds it, linked
+    # in or through an import thunk. A handler with a FuncInfo is proof enough
+    # of what the thunk leads to.
+    if len(insns) >= 2 and [i.mnemonic for i in insns[:2]] == ['mov', 'call'] \
+            and insns[0].op_str.startswith('eax, '):
+        handler, tgt = _int(insns[0].op_str[5:]), _int(insns[1].op_str)
+        head = (read(tgt, len(EH_PROLOG)) or b'') if tgt is not None else b''
+        if handler is not None and (head == EH_PROLOG or head[:2] == bytes((0xFF, 0x25))):
             fi = funcinfo(read, handler)
             if fi is not None:
                 out = set()
@@ -243,6 +277,24 @@ def _selftest():
     put(0x1A00, bytes.fromhex('6a08' 'b800200000' 'e8f4460000'))
     p3 = list(md.disasm(read(0x1A00, 12), 0x1A00))
     assert frame(md, read, p3) == ({0x1050}, 4), frame(md, read, p3)
+    # `mov eax, handler; call _EH_prolog` through an import thunk at 0x6200
+    # (MFC42). The handler's stub ends in a short jump; the catch block jumps
+    # to its own end, and one of its paths rethrows and never returns.
+    put(0x6200, bytes.fromhex('ff2500700000'))
+    put(0x2100, bytes.fromhex('b800350000' 'eb00'))
+    put(0x3500, struct.pack('<5I', 0x19930520, 1, 0x3100, 1, 0x3600))
+    put(0x3600, struct.pack('<5I', 0, 0, 1, 1, 0x3700))
+    put(0x3700, struct.pack('<4I', 0, 0, 0, 0x1200))
+    put(0x1200, bytes.fromhex('85c0' '7405' 'e800000000' 'e9f2000000'))   # test; je; call; jmp 0x1300
+    put(0x1300, bytes.fromhex('b860100000' 'c3'))
+    put(0x1B00, bytes.fromhex('b800210000' 'e8f6460000'))
+    thunk = list(md.disasm(read(0x1B00, 10), 0x1B00))
+    assert frame(md, read, thunk) == ({0x1060}, 4), frame(md, read, thunk)
+    # The same with the helper linked in, at 0x6300.
+    put(0x6300, EH_PROLOG)
+    put(0x1B20, bytes.fromhex('b800210000' 'e8d6470000'))
+    own = list(md.disasm(read(0x1B20, 10), 0x1B20))
+    assert frame(md, read, own) == ({0x1060}, 4), frame(md, read, own)
     print('eh32 selftest: ok')
 
 

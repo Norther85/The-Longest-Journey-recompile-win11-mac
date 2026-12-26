@@ -1474,10 +1474,17 @@ RECOMP_WEAK void (*recomp_trap_hook)(uint32_t code, uint32_t va);
 /* A lifted RECOMP_ITAIL is always followed by a return (lift32, generate),
  * so the call may return for it: clang's musttail makes it a jump, which wasm
  * needs (-mtail-call) and native code gets anyway. The registers are already
- * out, so skipping the caller's RECOMP_REGS_IN/OUT changes nothing. */
+ * out, so skipping the caller's RECOMP_REGS_IN/OUT changes nothing.
+ * Not from a body with a landing pad (RECOMP_EH_FRAME, which shadows
+ * _eh_pad): the pad is in its host frame, and what it jumps to can be the
+ * rest of the same function (MFC42's blocks are sorted by use, across the
+ * image). There it stays a call, and RECOMP_EH_LEAVE runs after it. */
+enum { _eh_pad = 0 };
 #if defined(__clang__) && defined(__has_attribute)
 #if __has_attribute(musttail)
-#define RECOMP_TAIL_CALL(fn) __attribute__((musttail)) return (fn)()
+#define RECOMP_TAIL_CALL(fn) do { \
+    if (!_eh_pad) __attribute__((musttail)) return (fn)(); \
+    (fn)(); RECOMP_REGS_IN(); } while (0)
 #endif
 #endif
 #ifndef RECOMP_TAIL_CALL
@@ -1560,6 +1567,7 @@ void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
  * indirect call or jump to an address that has no dispatch entry; the miss
  * goes to recomp_eh_jump_hook, which longjmps here. */
 #define RECOMP_EH_FRAME(off_, list_)                                          \
+    enum { _eh_pad = 1 };                                                     \
     recomp_ehframe_t _ehf;                                                    \
     _ehf.entry_esp = g_esp;                                                   \
     _ehf.func = g_cur_func;                                                   \

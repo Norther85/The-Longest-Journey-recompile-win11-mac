@@ -49,6 +49,11 @@ int main(void) {
     ok("quit -> WM_QUIT", hle_msg_pop(&msg, &wp, &lp) && msg == WM_QUIT);
     ok("queue now empty", hle_msg_pop(&msg, &wp, &lp) == 0);
 
+    /* screen.c's vivid look: greys stay, a color gets stronger */
+    ok("vivid grey", hle_screen_vivid_pixel(0xFF808080u) == 0xFF808080u);
+    ok("vivid black and white", hle_screen_vivid_pixel(0xFF000000u) == 0xFF000000u && hle_screen_vivid_pixel(0xFFFFFFFFu) == 0xFFFFFFFFu);
+    ok("vivid red", hle_screen_vivid_pixel(0xFFC02020u) == 0xFFEA0909u);
+
     hle_present_close();
     if (fails == 0) printf("present_selftest: all checks passed\n");
     return fails != 0;

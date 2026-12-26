@@ -239,10 +239,116 @@ static void c_ret0_2(void) { RET(0, 2); }
 static void c_ret0_3(void) { RET(0, 3); }
 static void c_ret0_4(void) { RET(0, 4); }
 
-/* ---- VERSION: no version resources here ---- */
-static void v_GetFileVersionInfoSizeA(void) { if (A32(1)) MEM32(A32(1)) = 0; hle_set_last_error(1813u); RET(0, 2); }
-static void v_GetFileVersionInfoA(void) { hle_set_last_error(1813u); RET(0, 4); }
-static void v_VerQueryValueA(void) { if (A32(3)) MEM32(A32(3)) = 0; RET(0, 4); }
+/* ---- VERSION: a program's version resource, read from its own file ---- */
+#define ERROR_RESOURCE_TYPE_NOT_FOUND 1813u
+
+static uint32_t rd16(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8; }
+static uint32_t rd32(const uint8_t *p) { return rd16(p) | rd16(p + 2) << 16; }
+
+/* The len bytes at an RVA of the PE file f, or NULL when it does not have them. */
+static const uint8_t *at_rva(const uint8_t *f, size_t n, uint32_t rva, uint32_t len) {
+    uint32_t nt = rd32(f + 0x3C);
+    size_t s = (size_t)nt + 24 + rd16(f + nt + 20);
+    for (uint32_t k = rd16(f + nt + 6); k-- && s + 40 <= n; s += 40) {
+        uint32_t at = rva - rd32(f + s + 12), size = rd32(f + s + 16);
+        uint64_t raw = (uint64_t)rd32(f + s + 20) + at;
+        if (at < size && len <= size - at && raw + len <= n) return f + raw;
+    }
+    return NULL;
+}
+/* A resource directory's entry for id (0: the first): its offset word, or 0. */
+static uint32_t rsrc_entry(const uint8_t *root, uint32_t size, uint32_t dir, uint32_t id) {
+    dir &= 0x7FFFFFFFu;
+    if (dir > size - 16) return 0;
+    uint32_t count = rd16(root + dir + 12) + rd16(root + dir + 14);
+    for (uint32_t e = dir + 16; count-- && e <= size - 8; e += 8)
+        if (!id || rd32(root + e) == id) return rd32(root + e + 4);
+    return 0;
+}
+/* The file's VS_VERSIONINFO, for free(), or NULL. A name without a folder is
+ * looked for in the current one only. */
+static uint8_t *version_resource(const char *name, uint32_t *size) {
+    char path[1024];
+    uint8_t *f = NULL, *out = NULL;
+    const uint8_t *root, *p;
+    long n = 0;
+    *size = 0;
+    if (!name || !hle_host_path(name, path, sizeof path)) return NULL;
+    FILE *in = fopen(path, "rb");
+    if (in && fseek(in, 0, SEEK_END) == 0) n = ftell(in), rewind(in);
+    if (n > 0x40) f = (uint8_t *)malloc((size_t)n);
+    if (f && fread(f, 1, (size_t)n, in) == (size_t)n && f[0] == 'M' && f[1] == 'Z') {
+        uint32_t nt = rd32(f + 0x3C);
+        uint32_t len = nt < (uint32_t)n && (uint32_t)n - nt >= 0x88 && rd32(f + nt) == 0x4550u ? rd32(f + nt + 0x8C) : 0;
+        if (len >= 16 && (root = at_rva(f, (size_t)n, rd32(f + nt + 0x88), len)) != NULL) {
+            uint32_t type = rsrc_entry(root, len, 0, 16), e = type ? rsrc_entry(root, len, type, 0) : 0;
+            e = e ? rsrc_entry(root, len, e, 0) : 0;     /* RT_VERSION, the first name, the first language */
+            if (e && e <= len - 16 && (p = at_rva(f, (size_t)n, rd32(root + e), rd32(root + e + 4))) != NULL) {
+                *size = rd32(root + e + 4);
+                out = (uint8_t *)malloc(*size + 1);
+                memcpy(out, p, *size);
+            }
+        }
+    }
+    free(f);
+    if (in) fclose(in);
+    return out;
+}
+static void v_GetFileVersionInfoSizeA(void) {            /* (name, &handle) */
+    uint32_t n;
+    if (A32(1)) MEM32(A32(1)) = 0;
+    free(version_resource(ASTR(0), &n));
+    if (!n) hle_set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
+    RET(2 * n, 2);                                       /* the second half is for VerQueryValueA's text */
+}
+static void v_GetFileVersionInfoA(void) {                /* (name, handle, size, buf) */
+    uint32_t n, room = A32(2);
+    uint8_t *r = version_resource(ASTR(0), &n);
+    if (r && A32(3)) memset(APTR(3), 0, room), memcpy(APTR(3), r, n < room ? n : room);
+    free(r);
+    if (!n) hle_set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
+    RET(n != 0, 4);
+}
+/* VerQueryValueA(block, "\\StringFileInfo\\040904b0\\FileVersion", &ptr, &len).
+ * The block is a tree. A node: u16 its length, u16 its value's, u16 whether that
+ * is text (then counted in characters), the key in UTF-16, the value, the
+ * children, each starting on a multiple of 4. Text is given in the guest's code
+ * page (Latin-1 here), written after the tree, where the size asked for left room. */
+static void v_VerQueryValueA(void) {
+    uint8_t *top = (uint8_t *)APTR(0);
+    const char *path = ASTR(1);
+    uint32_t end = top ? rd16(top) : 0, node = 0;
+    if (A32(3)) MEM32(A32(3)) = 0;
+    while (end && path) {
+        uint32_t stop = node + rd16(top + node), v = node + 6, text = rd16(top + node + 4), len = rd16(top + node + 2), k;
+        if (stop > end) stop = end;
+        while (v + 2 <= stop && rd16(top + v)) v += 2;
+        v = (v + 2 + 3) & ~3u;
+        while (*path == '\\') path++;
+        if (!*path) {
+            if (text) {
+                uint8_t *out = top + end + v / 2;
+                for (k = 0; k < len && v + 2 * k + 2 <= stop && rd16(top + v + 2 * k); k++)
+                    out[k] = (uint8_t)(rd16(top + v + 2 * k) < 256 ? top[v + 2 * k] : '?');
+                out[k] = 0, len = len ? k + 1 : 0;
+                MEM32(A32(2)) = hle_va(out);
+            } else MEM32(A32(2)) = hle_va(top + v);
+            if (A32(3)) MEM32(A32(3)) = len;
+            RET(1, 4);
+        }
+        size_t want = strcspn(path, "\\");               /* the child of that name */
+        uint32_t c = (v + len * (text ? 2 : 1) + 3) & ~3u;
+        for (node = 0; c + 6 < stop && rd16(top + c); c = (c + rd16(top + c) + 3) & ~3u) {
+            for (k = 0; k < want && c + 6 + 2 * k + 2 <= stop && rd16(top + c + 6 + 2 * k) < 128 &&
+                        (rd16(top + c + 6 + 2 * k) | 0x20) == ((uint8_t)path[k] | 0x20u); k++) { }
+            if (k == want && c + 6 + 2 * k + 2 <= stop && !rd16(top + c + 6 + 2 * k)) { node = c; break; }
+        }
+        if (!node) break;
+        path += want;
+    }
+    hle_set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
+    RET(0, 4);
+}
 
 /* ---- SHELL32 ---- */
 static void s_FindExecutableA(void) { if (A32(2)) MEM8(A32(2)) = 0; RET(31u, 3); }   /* SE_ERR_NOASSOC */

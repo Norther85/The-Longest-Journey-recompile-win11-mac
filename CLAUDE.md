@@ -9,11 +9,15 @@ point of the project: it is for a Mac player whose favourite game this is.
 ## This game
 
 - Five lifted modules: `game.exe`, `DX_Module.dll`, `w_module.dll`,
-  `s_module.dll`, `l_module.dll`. The four DLLs share one linked base, so
-  `tlj-recomp/tools/rebase.py` moves three. Its `MODULES` table is the only
-  place for bases, and `g_modules` in `src/runtime/host.c` has to match it.
+  `s_module.dll`, `l_module.dll`; on the Mac a sixth, `mfc42.dll`. The four DLLs
+  share one linked base, so `tlj-recomp/tools/rebase.py` moves three. Its
+  `MODULES` table is the only place for bases, and `g_modules` in
+  `src/runtime/host.c` and `g_mod` in `src/posix/modules.c` have to match it.
 - The engine DLLs export C++ classes with MFC types (`CString`, `CRect`) in the
-  signatures. On Windows, MFC42 and MSVCRT load natively; the Mac has neither.
+  signatures. On Windows, MFC42 and MSVCRT load natively. The Mac has neither:
+  MFC42 is lifted, MSVCRT is written by hand (`src/posix/crt.c`).
+- Two hosts: `src/runtime/` calls real Windows, `src/posix/` answers for it on the
+  Mac, over the toolkit's `win32hle`. `docs/mac-port.md` has the Mac's findings.
 - Registry key: `Software\Paper Sun\Roots\`.
 - ScummVM's `stark` engine already plays this game, on Mac too. It is GPL and
   this project is MIT: use it to understand formats and to compare behaviour,
@@ -31,6 +35,11 @@ py -3 tools\rebase.py; py -3 tools\catalog.py; py -3 run_lift.py
 (run it from PowerShell: the space in the folder's name breaks `cmd /c` from Git
 Bash) and `build\tlj.exe` (Polish: `tlj-pl.exe`, from `TLJ_LANG=pl` for the tools), a dry run that must end in `dry run OK`. `--attach`
 also starts the engine DLLs, `--run` enters the game.
+
+On the Mac `zsh build.command` does all of it and makes the application; the
+single steps are at the end of `docs/mac-port.md`. What it generates has folders of
+its own (`work-mac`, `gen-mac`, `build-mac`), in `~/Library/Caches` when the project
+is on a network drive.
 
 # Rules for every recompilation project
 

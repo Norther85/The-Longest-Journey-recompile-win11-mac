@@ -19,5 +19,5 @@
   "toolchain": "Pcrecomp",
   "approach": "Static x86-to-C recompilation of game.exe and its four engine DLLs",
   "maintainers": [{ "name": "Norther85", "link": "https://github.com/Norther85" }],
-  "notes": "All five modules recompile to C with 0 lift errors. The Windows host builds and connects every import; the game starts and reaches the first scene of the prologue, where saving and loading work. Played by hand for a few minutes. The Polish release builds too. Windows 11 first, then macOS on Apple Silicon."
+  "notes": "All five modules recompile to C with 0 lift errors. The Windows host builds and connects every import; the game starts and reaches the first scene of the prologue, where saving and loading work. Played by hand for a few minutes. The Polish release builds too. A native macOS version for Apple Silicon reaches the same point, in both languages. The rest of the game is not tested."
 }

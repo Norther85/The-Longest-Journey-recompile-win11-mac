@@ -7,7 +7,8 @@
  *     and converted to 32-bit, and a clip region keeps a column out;
  *   - mmioDescend finds a RIFF form and a chunk in it, mmioRead reads it;
  *   - CreateFontA's width stretches its text as CreateFontIndirectA's lfWidth
- *     does (where a TrueType font is installed to measure).
+ *     does (where a TrueType font is installed to measure);
+ *   - DrawTextA breaks lines, measures them and draws inside its rectangle.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -113,6 +114,38 @@ int main(void) {
         } else {
             printf("(no TrueType font to measure: CreateFontA's width not checked)\n");
         }
+    }
+
+    /* DrawTextA into a 32-bit surface of 200x100 */
+    {
+        static uint32_t surface[200 * 100];
+        uint32_t dc = hle_gdi_surface_dc((uint8_t *)surface, 200, 100, 800, 32), face = hle_guest_strdup("Arial"), *b = (uint32_t *)hle_alloc(16);
+        uint32_t a[14] = { (uint32_t)-11, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face };
+        call("SelectObject", 2, (uint32_t[]){ dc, call("CreateFontA", 14, a) });
+        call("SetBkMode", 2, (uint32_t[]){ dc, 1 });
+        call("SetTextColor", 2, (uint32_t[]){ dc, 0x0000FFu });       /* red */
+#define DRAW(text, l, t, r, bo, fmt) (b[0] = (uint32_t)(l), b[1] = (uint32_t)(t), b[2] = (uint32_t)(r), b[3] = (uint32_t)(bo), \
+        call("DrawTextA", 5, (uint32_t[]){ dc, hle_guest_strdup(text), 0xFFFFFFFFu, A(b), (uint32_t)(fmt) }))
+        uint32_t h = DRAW("word", 10, 20, 11, 21, 0x400), word = b[2] - 10;
+        ok("DT_CALCRECT: one line", h > 8 && b[3] == 20 + h && b[0] == 10 && b[1] == 20 && word > 10);
+        ok("DT_CALCRECT: CR LF, LF, and one at the end", DRAW("word\r\nword\nword\n", 0, 0, 0, 0, 0x400) == 3 * h && b[2] == word);
+        ok("DT_WORDBREAK: two lines of two words", DRAW("word word word word", 0, 0, (int)(2 * word + word / 2), 0, 0x410) == 2 * h &&
+           b[2] > 2 * word && b[2] < 3 * word);
+        ok("DT_WORDBREAK: a word wider than the room", DRAW("word word", 0, 0, 3, 0, 0x410) == 2 * h && b[2] == word);
+        uint32_t amp = (DRAW("a&b", 0, 0, 0, 0, 0x400), b[2]);
+        ok("DT_NOPREFIX keeps the '&'", (DRAW("a&b", 0, 0, 0, 0, 0xC00), b[2]) > amp && (DRAW("ab", 0, 0, 0, 0, 0xC00), b[2]) == amp);
+        uint32_t tab = (DRAW("\t", 0, 0, 0, 0, 0x440), b[2]);
+        ok("DT_EXPANDTABS", tab > 8 && (DRAW("a\t", 0, 0, 0, 0, 0x440), b[2]) == tab);
+        DRAW("word word word word word", 50, 40, 120, 48, 0x111 & ~0x100);     /* centred, wrapped, cut off by the rectangle */
+        int in = 0, out = 0, other = 0;
+        for (int i = 0; i < 200 * 100; i++) {
+            int x = i % 200, y = i / 200;
+            if (!surface[i]) continue;
+            if (x >= 50 && x < 120 && y >= 40 && y < 48) in++; else out++;
+            other |= (surface[i] & 0xFFFF) != 0;
+        }
+        ok("DrawTextA draws in its rectangle only, in its colour", in > 20 && !out && !other);
+        hle_gdi_release_dc(dc);
     }
 
     printf("%s: %d failure(s)\n", fails ? "FAIL" : "ok", fails);

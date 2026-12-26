@@ -1,87 +1,194 @@
-# Mac port plan (Apple Silicon)
+# The Mac version (Apple Silicon)
 
-Goal: the recompiled game as a native arm64 app. No Wine, no Rosetta. It should
-play as the Windows build does: picture, sound, movies, saves, both languages.
+The recompiled game as a native arm64 program: no Wine, no Rosetta. It runs the
+same lifted code as the Windows program, over a second host, `src/posix/`. The
+player's own Mac builds it from the player's own game, with `build.command`.
 
-Written 2026-12-26 against commit `a64112b`. Nothing here is built yet. "Measured"
-means tried on that day; everything else is a plan.
+Planned and built on 2026-12-26; the plan is this file's history in Git. Measured
+on an M4 Mac mini, macOS 26.5.1. "Script" below means a test run judged from saved
+pictures, sound and logs; "by hand" means the user.
 
-## What was measured
+## Where it stands
 
-| Question | Answer |
-|---|---|
-| Does our generated C compile for a 64-bit machine? | Yes: 42 files of the English lift and its dispatch, 0 failures (gcc on x86-64, `RECOMP_MEM_BASE=0x100000000000`). Compiled only, not linked or run |
-| Can MFC42 be recompiled like the game? | It lifts: 14,688 functions, 0 errors, 3 unimplemented instructions (`insb` twice, `daa`). So do `msvcp60.dll` (4,305) and `msvcirt.dll` (702). All three have relocations and do not overlap our modules. Not run |
-| Which Windows calls do the game's modules make? | 34 kernel32, 47 user32, 15 gdi32, 11 advapi32, 5 winmm, 4 wsock32, 3 version, 2 ddraw, 1 dsound |
-| How many does the toolkit's portable layer have? | All but 9: `DrawFocusRect`, `GetDoubleClickTime`, `SystemParametersInfoA`, `SetDIBits`, `RegFlushKey`, `auxGetDevCapsA`, `auxGetNumDevs`, `auxGetVolume`, `auxSetVolume`. By name only: having one does not mean it does what this game expects |
-| And for MFC42 itself? | Not in the layer: 9 of 121 kernel32, 60 of 195 user32, 69 of 112 gdi32. Most is printing, metafiles, scroll bars and OLE menus, which a game should not reach |
-| C runtime (MSVCRT) | Absent from the layer. 75 functions for the game, 133 with MFC42, 185 with the two C++ libraries too |
-| Movies | 123 Bink (`.bbb`) and 440 Smacker (`.sss`) files. ffmpeg opens all 563; 14 were decoded (up to 20 s each) without an error |
-| 3D | The game loads `D3DIM.DLL` even with `bool_UseHardware=0`, so it does need Direct3D. Which interface version it asks for: not measured |
+| | Result | Checked by |
+|---|---|---|
+| Recompiled to C | English 29,860 functions, Polish 29,863 (the game's five modules and MFC42), **0 lift errors** | script |
+| Main menu, English | not one pixel differs from the Windows build's (640x480) | script |
+| April on the cliff | 0.4% of the pixels differ: her shadow, see below | script |
+| Played through | logo movie, menu, new game, the prologue up to the first scene; the scene next to it. **Nothing after the prologue** | script |
+| Sound | menu music, movies, voices and effects as loud as on Windows with the same settings | script; heard by the user |
+| Movies | Bink in both resolutions, Smacker | script |
+| Saves | save, load after a fresh start, load a save made on Windows, in both languages | script |
+| Mac saves on Windows | not tried | |
+| Window | F9, F11, F12, the menu (Cmd+comma, F10, the menu bar), full screen, mouse | script; by hand |
+| Yes/no boxes (load, overwrite, quit) | the pointer is in them, both buttons work, in both languages | script; by hand |
+| Language switch | English to Polish and back, each with its own saves | script |
+| Speed | 60 pictures a second in the first scene (Windows build: 16 to 21), 12% of one core, 125 MB | script |
+| Loading a save | 1.0 s | script |
 
-## What replaces what
+## How it is made
 
 | On Windows | On the Mac |
 |---|---|
-| `native32` (calls real Windows, 32-bit) | `win32hle` in pcrecomp: Windows calls written in C on POSIX and SDL2. Its readme lists four titles that run on it |
-| 32-bit addresses | the game's 4 GB at one fixed place (`RECOMP_MEM_BASE`), already in the lifter's header |
-| MFC42, native | MFC42 lifted from the player's own game folder, as a sixth module |
-| MSVCP60, MSVCIRT | 14 and 3 functions: written by hand. Lifting them would need 52 more C runtime functions |
-| MSVCRT | written by hand on the Mac's C library, with everything the game sees in its own memory |
-| C++ exceptions | `eh32.c`, which reads the game's own tables. `win32hle` has none: `RaiseException` ends the run |
-| Bink | `win32hle/bink.c` (ffmpeg) |
-| Smacker | new, 13 functions, modelled on `bink.c` |
-| Direct3D | `win32hle/d3d.c`: offers only `IDirect3D3` and one "HAL" device. This game may ask for the older interfaces or the RGB device |
-| DirectSound | `win32hle/dsound.c` |
-| Window, F9 to F12 | `win32hle/screen.c`: has F11, F12 and a popup menu. F9 color and the language entry are to be added |
-| `host.c` | a second, smaller host in `src/posix/` |
+| `native32` (calls real Windows, 32-bit) | `win32hle` in pcrecomp: Windows calls written in C on POSIX and SDL2. What this game needed of it and it lacked is listed in `plan.md`, "Local toolkit fixes" |
+| 32-bit addresses | the game's 4 GB is one block of a 64-bit process, at `0x100000000000` (`RECOMP_MEM_BASE`) |
+| MFC42, native | lifted from the player's own `mfc42.dll` as a sixth module, at its linked base 0x6C230000 (`tools/rebase.py`) |
+| MSVCRT | `crt.c`: written by hand on the Mac's C library, with everything the game sees in its own memory, and Windows' text mode |
+| MSVCP60, MSVCIRT | `cxxrt.c`: the few functions the modules use |
+| C++ exceptions | `eh.c`, a port of `eh32.c`: the guest's own tables say who catches |
+| The rest of USER32, GDI32, KERNEL32 that MFC calls | `winmore.c` |
+| Bink | `win32hle/bink.c` (FFmpeg), with the layout of version 0.8 |
+| Smacker | `smack.c` (FFmpeg) |
+| `host.c`, `modules32.c` | `host.c`, `modules.c` |
+| a private desktop and a window over it | the toolkit's own `screen.c`; the game's windows exist only in its memory |
+| the entries in the title bar's menu | `macmenu.m`: the same in the Mac's menu bar, under Game |
 
-Fixes in `host.c` that are the game's, and must come along: the mixer's start
-position (0x105211F4), `still_loading` (0x10403297), the resting loader threads
-(`shim_WaitForSingleObject`), the registry paths, `ClipCursor`/`SetCursorPos`, and
-the language switch by exit code 88.
+Everything generated for the Mac has a folder of its own (`work-mac/`,
+`src/recomp/gen-mac/`, `gen-mac-pl/`, `build-mac/`), so one checkout can serve
+both systems. `TLJ_OUT` puts all of it somewhere else: over a network drive the
+build would take many times as long.
 
-## Order of work
+An import nobody answers is bound to a stub that stops the run and names it. There
+are 50 of those (printing, metafiles, OLE menus in MFC); no test has reached one.
 
-Each step has one new risk and a check. Steps 1 to 4 need no Mac.
+### The application
 
-1. **MFC42 lifted, still on Windows.** Add it as a module of the present build.
-   Everything around it is known to work, so a fault is MFC's lift.
-   *Done when* menu, first scene, save and load pass as they do now.
-2. **The same on Linux (WSL2, Ubuntu is on this PC), no window.** The toolkit's
-   own selftests first. Then the new host, the C runtime, and `eh32` joined to
-   `win32hle`.
-   *Done when* the five modules' constructors run and the game reaches its first
-   window.
-3. **Picture.** DirectDraw, then Direct3D. First log on Windows which interfaces,
-   device and formats the game asks for.
-   *Done when* the menu and April on the cliff match the Windows screenshots.
-4. **Sound, movies, input, saves, both languages**, on Linux.
-   *Done when* `--test` runs do what they do on Windows, and a Windows save loads.
-5. **The Mac.** Clang and arm64: threads (ARM orders memory differently from x86),
-   floating point, Retina mouse coordinates.
-   *Done when* it plays by hand on the Mac at the Windows build's speed or better.
-6. **`build.command`**, the Mac's `build.ps1`: checks Xcode's tools and Homebrew
-   packages, takes the GOG installers from `cd/`, recompiles, and makes
-   "The Longest Journey.app". Built on the same Mac it runs on, it needs no
-   Apple developer account.
+`tools/mac_app.py` makes "The Longest Journey.app": the programs, the rebased
+images, the game's files, and the 34 libraries of Homebrew's they need, so that it
+goes on working when Homebrew updates or removes them. It is signed ad hoc, which
+is enough on the Mac it was built on. **It holds the whole game: it must not be
+passed on.**
 
-## Risks, largest first
+It never writes into itself. What the game writes goes to `~/Library/Application
+Support/The Longest Journey/en` or `/pl`, through the toolkit's overlay
+(`hle_path.c`): a file is looked for there first, then in the application. The
+first time, the saves in the player's game folder are copied there.
 
-1. **MFC42 inside `win32hle`.** It makes the game's windows, hooks and message
-   loop, so the layer must behave like Windows in places no game on it needed.
-   If this fails: write the 334 MFC functions the game uses by hand, which is
-   far more work. Step 1 and 2 find out early.
-2. **C++ exceptions.** The save bug showed MFC throws in normal play. `eh32.c` was
-   written with other hosts in mind (`EH32_STANDALONE`), but not tried on
-   `win32hle` here.
-3. **Direct3D**: older interfaces than the layer has.
-4. **Threads**: the loaders depend on Windows' timing (see the frame drops in
-   `plan.md`).
+Files are cloned, not copied, when the game is on the same disk (APFS), and the 972
+MB the two languages have in common are stored once. Both languages: 2.8 GB.
 
-## Needed from the player's side
+## Found on the way
 
-- Access to the Mac for steps 5 and 6, its model and macOS version, about 10 GB
-  free (an estimate). The recompiled code comes from the game, so it cannot be
-  built on a public build service.
-- The GOG installers, copied to that Mac.
+In the order they came up. Addresses are ours (rebased).
+
+- **Exceptions in MFC42.** Its functions install their handlers with an imported
+  `_EH_prolog`, its handler stubs end in a short jump, and its blocks are sorted by
+  use, across the whole image. The lifter knew none of the three. Its catch blocks
+  0x6C24BF64, 0x6C24C188 and 0x6C281178 are seeds (`tools/seeds/mfc42.dll.*`).
+- **Clang's `musttail`** may not leave a function whose frame a landing pad is in
+  (`_eh_pad` in `recomp_types.h`).
+- **Direct3D.** The game asks for `IDirect3D2` (DirectX 5; the GUID at 0x10064C20),
+  which the toolkit did not have. It tries the HAL device (0x10014597), then the
+  software ones, MMX and RGB (0x10042550). GOG sets `bool_UseHardware=0`, so its
+  surfaces are in system memory, a HAL device has to refuse those, and the game goes
+  on to a software one.
+- **Characters drawn in stripes.** The game asks `TransformVertices` for the
+  rectangle a character covers and clears the depth buffer there (0x100151C0,
+  0x10015290, 0x10043360). The toolkit answered "ok" and wrote nothing, so nothing
+  was ever cleared. Answers of this kind were the most common fault; the others
+  were `DrawTextA`, `TranslateAcceleratorA` and `SetActiveWindow`.
+- **No key did anything.** The game makes two hidden dialogs and gives the keyboard
+  back with `SetActiveWindow`; an edit box nobody sees had it.
+- **Texts in other places than on Windows.** `DrawTextA` lays a line out by GDI's
+  own measures, which come from the font's VDMX table. With them, the menu is the
+  same picture.
+- **Low resolution movies for no reason.** The game judges the computer by
+  `BinkGetSummary`, which was missing: it writes `bool_HighResVideo=0` when a tenth
+  of the logo movie's frames were skipped (0x100232AF). 61 of the 123 Bink movies are
+  the low resolution ones, stored at half their height. Later the same again, after Esc
+  in the first 0.7 s: a tenth of fewer than ten frames is 0, and 0 were skipped. That is
+  the game's own arithmetic; `h_BinkGetSummary` in `host.c` answers ten frames at least.
+- **A saved game took 8 to 10 s to load, now 1.0 s.** The game waits for its loader
+  threads in steps of 2 ms (`W_ArchiveLoader_t::GetRootPtr` 0x10413D40, `Sleep` at
+  0x1041451E and 0x10603A42). The host lets those threads rest a millisecond at each
+  look, or they take the machine from the thread that draws (`plan.md`, frame
+  drops). While the game waits, they no longer rest.
+- **40 pictures a second instead of 60.** Thunk 0x10403297 is not "still loading?",
+  as noted for Windows, but S_Module's `VoiceWrapper_t::IsPlaying`. game.exe asks
+  it in a bare loop only after it has stopped a voice (0x0041C6A0); a scene asks it
+  about each of its sounds twice a picture (0x10444BC0, 0x1043B320). The
+  millisecond after every "yes" cost a third of the pictures. Now only the same
+  voice asked about again at once waits.
+- **A whole core busy with nothing.** `OnIdle` (0x0040D3A0) and `BinkWait` (350,000
+  questions a second) are asked again and again until it is time for the next
+  picture. Each now rests half a millisecond when there was nothing to do: 12% of a
+  core instead of 80%.
+- **Speed does not change the game.** April needs the same time for the same way at
+  9, 41 and 58 pictures a second.
+- **No pointer in the yes/no boxes.** Found by the user. The box (0x0041D5F0) is an MFC
+  dialog that draws itself and the pointer at every WM_PAINT (0x0041E2B0) and never says
+  that it has painted, so Windows sends the next one at once: that is what moves the
+  pointer. The toolkit took any dialog for painted after the first (`painted` in
+  `user32.c`). Three things in `host.c` belong to it: a rest of 8 ms after each paint,
+  or a core is busy; the pointer is put into the box when it opens, which `ClipCursor`
+  does on Windows; and the Mac's own arrow shows beyond the box's right and lower edge,
+  where nothing is left of the game's.
+- **F10 does something else.** Found by the user. macOS can keep that key for itself
+  ("Application windows", among the keyboard's shortcuts), and then no program sees it.
+  Cmd and the comma, the Mac's keys for settings, open the same menu, and its entries
+  are in the menu bar (`macmenu.m`), which macOS shows in a window but not in full
+  screen. While macOS runs a menu or a question of its own, the game stands still but
+  its sound threads must not (`mac_away`), or its last second plays again and again.
+
+**For the Windows host**: a save takes 10 to 15 s to load there, and its scenes run
+at 16 to 21 pictures a second. It has the same three places, so the changes for
+loading, voices and idle work (`h_Sleep`, `still_playing` and `idle` in
+`src/posix/host.c`) may help it as much. Not tried there.
+
+## Different from the Windows build
+
+- **April's shadow is half transparent; the Windows build shows it solid black.**
+  The game draws it in half-transparent black (`7F000000`) with blending on.
+  Windows' software renderer does not blend it, ours does. Kept: it is what the game
+  asks for.
+- Pages of the diary show the mouse pointer in the corner until the mouse moves.
+- The game's launcher is passed over, as on Windows, and so are its settings.
+
+Not a fault, though it looks like one: the bar under the picture is black after a
+page of the diary was open. Windows does the same.
+
+## Still to do
+
+1. **Play it.** Everything after the prologue, by hand.
+2. A display with two pixels to the point (Retina): the arithmetic is there, the
+   Mac it was tested on has none.
+3. Load a save made on the Mac in the Windows build.
+4. macOS versions other than 26.5, and Macs other than the M4: not tried. The
+   application asks for the version Homebrew's libraries were made for.
+5. When the game was started in full screen, F11 leaves a window as large as the desktop,
+   not one of 1280x960. SDL makes it so; `hle_screen_open` could set the size.
+
+## Building and testing by hand
+
+`build.command` does all of this; `--help` lists its options. By hand, from
+`tlj-recomp/`, with `game` a link to the game's folder:
+
+```sh
+python3 tools/rebase.py && python3 tools/catalog.py && python3 run_lift.py
+cmake -S src/posix -B build-mac -G Ninja && ninja -C build-mac
+build-mac/tlj                                             # dry run
+build-mac/tlj --run                                       # play
+build-mac/tlj --run --headless --key 3 1 --shot 8 menu.bmp --close 9
+```
+
+`TLJ_LANG=pl` is for the Polish game (`game-pl`, `tlj-pl`). The test options are the
+Windows program's, without `--profile`, `--sound` and `--record`. Folders given with
+`--game` and `--rebased` are those of the language it is started in; after a change of
+the language the other one's own folders count. A `--headless` run has no window and no
+sound. To have its sound in a file, raw 16-bit stereo at 44,100
+Hz: `SDL_AUDIODRIVER=disk SDL_AUDIO_DRIVER=disk SDL_AUDIO_DISK_OUTPUT_FILE=FILE`
+(Homebrew's SDL2 is a layer over SDL3, which reads the last two names).
+
+What a run says about itself is chosen with variables. The toolkit's: `HLE_D3DTRACE`
+(2: every primitive), `HLE_DDTRACE`, `HLE_MSGTRACE`, `HLE_FILETRACE`, `HLE_REGTRACE`,
+`HLE_PRESENTTRACE` (pictures a second), and `HLE_DSRECORD=PREFIX` (what the game writes
+to each sound buffer, as `--record` on Windows). Ours: `TLJ_TRACE_EH` (every C++
+throw and where it lands) and `TLJ_TRACE` (every call to Windows; enormous).
+
+To reach the first scene in a test: `--key 3 1` (Esc, the logo movie), `--click 5 205
+230` (new game), then Esc every 2 s from 12 s; April has control at about 65 s. F2
+(save) does nothing before that, F3 (load) always works. With a save in the first
+slot, `--key 5 61 --click 7 125 107` is there after 8 s.
+
+The toolkit's self-tests (`pcrecomp/runtime/win32hle/*_selftest.c`) pass, all 17, with
+the game's memory at a fixed place and at a floating one.

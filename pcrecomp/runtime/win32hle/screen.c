@@ -82,6 +82,14 @@ static void settings_changed(void) {
 }
 static void menu_draw(void);
 static int g_menu_depth;                                 /* hle_screen_menu's levels open; 0: closed */
+/* The desktop has its own ways in and out of full screen (a Mac window's green
+ * button), so the window itself knows best. */
+static int is_fullscreen(void) {
+#ifndef __EMSCRIPTEN__
+    if (g_win) g_fullscreen = (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN) != 0;
+#endif
+    return g_fullscreen;
+}
 static void set_fullscreen(int on) {
     g_fullscreen = on, g_menu_depth = 0;
 #ifdef __EMSCRIPTEN__
@@ -94,11 +102,23 @@ static void set_fullscreen(int on) {
 void hle_screen_fullscreen(int on) { set_fullscreen(on != 0); }
 const char *hle_screen_settings(int *bars, int *fullscreen) {
     if (bars) *bars = g_bars;
-    if (fullscreen) *fullscreen = g_fullscreen;
+    if (fullscreen) *fullscreen = is_fullscreen();
     return k_modes[g_mode];
 }
-static uint32_t *g_conv;                                 /* 8-bit frames converted */
+static uint32_t *g_conv;                                 /* 8-bit and vivid frames converted */
 static size_t g_conv_n;
+/* The Windows presenter's vivid look: 1.3x saturation and a little contrast.
+ * present_d3d.c's formula worked out for one part of a pixel, 0 to 255:
+ * 1.404 c - 0.324 luma - 10.2, here in 1/65536. */
+static int g_vivid;
+void hle_screen_vivid(int on) { g_vivid = on != 0, g_shown_seq = ~0u; }
+int hle_screen_is_vivid(void) { return g_vivid; }
+uint32_t hle_screen_vivid_pixel(uint32_t c) {
+    int r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255, l = r * 6349 + g * 12464 + b * 2421 + 635699;
+    r = (r * 92013 - l) >> 16, g = (g * 92013 - l) >> 16, b = (b * 92013 - l) >> 16;
+    r = r < 0 ? 0 : r > 255 ? 255 : r, g = g < 0 ? 0 : g > 255 ? 255 : g, b = b < 0 ? 0 : b > 255 ? 255 : b;
+    return 0xFF000000u | (uint32_t)(r << 16 | g << 8 | b);
+}
 void (*hle_screen_frame_hook)(const uint8_t *px, int w, int h, int pitch, int bpp);   /* a recorder, a checksum */
 /* A host's own picture at twice the size (an HD layer): fills out with 2w x
  * 2h XRGB from the 16-bit frame and returns 1, or returns 0 for the 1x. */
@@ -354,7 +374,7 @@ static void present(int flip) {
         if (g_hd_n < (size_t)w * h * 4) { free(g_hd); g_hd_n = (size_t)w * h * 4; g_hd = (uint32_t *)malloc(g_hd_n * 4); }
         hd = g_hd && hle_screen_compose_hook(px, pitch, w, h, g_hd);
     }
-    int fmt = bpp == 16 && !hd ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB888;
+    int fmt = bpp == 16 && !hd && !g_vivid ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB888;
     int tw = hd ? 2 * w : w, th = hd ? 2 * h : h;
     if (!g_tex || g_tex_w != tw || g_tex_h != th || g_tex_fmt != fmt) {
         if (g_tex) SDL_DestroyTexture(g_tex);
@@ -363,12 +383,22 @@ static void present(int flip) {
     }
     if (hd) {
         SDL_UpdateTexture(g_tex, NULL, g_hd, tw * 4);
-    } else if (bpp == 8) {
+    } else if (bpp == 8 || g_vivid) {
         if (g_conv_n < (size_t)w * h) { free(g_conv); g_conv_n = (size_t)w * h; g_conv = (uint32_t *)malloc(g_conv_n * 4); }
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++) {
-                uint32_t e = pal ? pal[px[(size_t)y * pitch + x]] : 0;   /* PALETTEENTRY r, g, b */
-                g_conv[(size_t)y * w + x] = 0xFF000000u | (e & 0xFF) << 16 | (e & 0xFF00) | (e >> 16 & 0xFF);
+                const uint8_t *p = px + (size_t)y * pitch + (size_t)x * (bpp / 8);
+                uint32_t c;
+                if (bpp == 8) {
+                    uint32_t e = pal ? pal[*p] : 0;      /* PALETTEENTRY r, g, b */
+                    c = 0xFF000000u | (e & 0xFF) << 16 | (e & 0xFF00) | (e >> 16 & 0xFF);
+                } else if (bpp == 16) {
+                    uint32_t v = p[0] | (uint32_t)p[1] << 8;
+                    c = 0xFF000000u | ((v >> 11) * 527 + 23) >> 6 << 16 | ((v >> 5 & 63) * 259 + 33) >> 6 << 8 | ((v & 31) * 527 + 23) >> 6;
+                } else {
+                    memcpy(&c, p, 4);
+                }
+                g_conv[(size_t)y * w + x] = g_vivid ? hle_screen_vivid_pixel(c) : c;
             }
         SDL_UpdateTexture(g_tex, NULL, g_conv, w * 4);
     } else {
@@ -873,7 +903,7 @@ void hle_screen_pump(void) {
             }
             /* the presenter's keys, the Windows build's: they do not reach the game */
             if ((sc == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT)) || sc == SDL_SCANCODE_F11) {
-                if (e.type == SDL_KEYDOWN) set_fullscreen(!g_fullscreen);
+                if (e.type == SDL_KEYDOWN) set_fullscreen(!is_fullscreen());
                 break;
             }
             if (sc == SDL_SCANCODE_F12) {

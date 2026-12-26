@@ -6,6 +6,9 @@ tlj-recomp/game-pl
 tlj-recomp/work/
 tlj-recomp/src/recomp/gen/
 tlj-recomp/src/recomp/gen-pl/
+tlj-recomp/work-mac/
+tlj-recomp/src/recomp/gen-mac/
+tlj-recomp/src/recomp/gen-mac-pl/
 tlj-recomp/build/
 tlj-recomp/build-*/
 # Game files by type, wherever they end up

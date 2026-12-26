@@ -165,6 +165,10 @@ void  hle_block_begin(void);
 void  hle_block_end(void);
 /* Inside a shim: hand the machine to a waiting thread, if any. */
 void  hle_yield(void);
+/* How deep this thread's claims nest, and back to an outer depth, for a host
+ * that longjmps out of hle_call_guest (guest C++ exceptions). */
+int   hle_mach_depth(void);
+void  hle_mach_unwind(int depth);
 
 /* ---- user32 message queue, host-callable ----
  * So the optional SDL present/input layer can inject translated events, and a
@@ -265,8 +269,10 @@ extern void (*hle_on_exit)(int code);              /* run by ExitProcess before 
 void  hle_exit(int code);                          /* flush and leave, once */
 uint32_t hle_thread_id(void);                      /* GetCurrentThreadId's answer for this thread */
 int   hle_thread_done(uint32_t h);                 /* a CreateThread handle's thread has ended */
+int   hle_thread_priority(void);                   /* what the guest set this thread's priority to; 0 is normal */
 uint32_t hle_thread_id_new(void);                  /* an id for a thread about to start (CreateThread's) */
 void     hle_thread_id_adopt(uint32_t tid);        /* that thread, first thing: this is its id */
+int      hle_thread_suspended(void);               /* SuspendThread was called on this thread */
 uint32_t hle_ticks_ms(void);                       /* GetTickCount */
 void *hle_alloc(uint32_t n);                       /* a zeroed heap block (HeapFree-able), in guest memory */
 void  hle_free(void *p);
@@ -348,6 +354,7 @@ void hle_audio_stream_close(int id);
 int  hle_file_fd(uint32_t handle);                    /* a file HANDLE's descriptor, or -1 */
 extern const win32hle_shim win32hle_mss[];            /* Miles: file helpers, an MP3 ASI codec on ffmpeg (mss.c) */
 extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink.c; stubs without HLE_WITH_FFMPEG) */
+extern int hle_bink_version;                          /* the binkw32.dll the game was built for: 0 any 1.x, 8 for 0.8 (1999) */
 /* The SDL2 display and input for a DirectDraw game (screen.c): installs
  * itself as the pump hook. headless: no window (a script drives input). */
 int  hle_screen_open(const char *title, int fullscreen, int headless);
@@ -372,6 +379,9 @@ extern int (*hle_screen_overlay_hook)(const uint8_t *px16, int pitch, int w, int
                                       uint32_t *ov, int *dx, int *dy, int *dw, int *dh);
 int  hle_screen_scale(const char *name);   /* sharp, smooth, crt, nearest, integer: 0 if unknown */
 void hle_screen_bars(int blur);            /* the bars beside the picture: a blur of it, or black */
+void hle_screen_vivid(int on);             /* more color and contrast, the Windows presenter's F9; the host has the key */
+int  hle_screen_is_vivid(void);
+uint32_t hle_screen_vivid_pixel(uint32_t xrgb);
 extern void (*hle_screen_settings_hook)(const char *scale, int bars, int fullscreen);   /* F11/F12 changed them */
 void hle_screen_fullscreen(int on);        /* as F11 does, the settings hook told */
 void hle_screen_confine(int on);           /* hold the mouse in the picture while focused (default on) */
@@ -397,6 +407,12 @@ int  hle_screen_desktop(int *w, int *h);  /* the display's size (logical on a Ma
 #define HLE_DD_MAX_MODES 32
 int  hle_dd_modes(int dw, int dh, int (*out)[2]);
 const char *hle_font_file(const char *face, int bold, int italic);   /* a TrueType file for a Windows face (gdidc.c) */
+void hle_gdi_smooth_text(int on);                    /* 0: no font is smoothed, as with SPI_SETFONTSMOOTHING off; on at the start */
+/* The code page a program sees as the system's (CP_ACP): 1252 unless the host
+ * says 1250 (kernel32_crt.c). Characters both ways; -1 for one it has not. */
+extern int hle_code_page;
+uint16_t hle_char_to_wide(int code_page, uint8_t c);
+int      hle_wide_to_char(int code_page, uint16_t w);
 extern const win32hle_shim win32hle_advapi32[];       /* the registry; COMCTL32, VERSION, SHELL32 */
 /* The registry (advapi32.c), in memory: seeded by the host, optionally saved
  * to a file on every write. Roots are the HKEY_ values (HKLM 0x80000002). */

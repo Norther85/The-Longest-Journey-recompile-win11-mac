@@ -21,8 +21,8 @@ All are Win32 PE (i386), linker 6.0, with relocations and no TLS directory.
 Section entropy is 4.2 to 5.7 in the code: not packed.
 
 - Graphics: DirectDraw (`DirectDrawCreate`), with Direct3D reached through COM
-  (`D3DRenderLib_t`; the interface version is not checked yet). The game also
-  has software rendering. GOG ships no `ddraw.dll` wrapper, unlike Dungeon Siege.
+  (`D3DRenderLib_t`; `IDirect3D2`, so DirectX 5). The game also has software
+  rendering. GOG ships no `ddraw.dll` wrapper, unlike Dungeon Siege.
 - Video: Bink and Smacker. Sound: DirectSound, mixed on the game's own thread.
 - MFC42, MSVCRT, MSVCP60 and MSVCIRT are DLLs, shipped with the game.
 - `preferences.ini` already has `bool_SkipCD=1`, `bool_StartFullscreen=1`.
@@ -160,7 +160,8 @@ has played it or listened to it yet.
   Not the cause: thread switches inside a loop (a build that switches every 64
   loops was clean), and DirectSound's cursors (always on a whole sample).
 - The game plays its low resolution movies, with 22,050 Hz sound, when the computer
-  is busy. That is its own choice, not a fault.
+  is busy. That is its own choice, not a fault. Esc in the first ten frames of the logo
+  has the same effect, by its own arithmetic (0x100232AF); only the Mac host prevents it.
 - `--headless` runs are muted for the user. Windows remembers a program's mute, so
   every start sets it, on or off.
 - `--classic` is the game's own windows and DirectDraw. Not tried.
@@ -210,6 +211,11 @@ runs of three). `game.exe` asks "still loading?" in a bare loop (0x0041C6A0, vta
 slot 0x3C, thunk 0x10403297), and took the machine lock from the loader threads.
 The host answers that thunk (`still_loading`) and waits 1 ms after each "yes".
 Waits over 0.5 s are logged as `[present] no new picture`.
+
+Corrected later, on the Mac: the thunk is S_Module's `VoiceWrapper_t::IsPlaying`.
+The loop waits for a voice it has just stopped; a scene also asks it about every
+sound, twice a picture, and pays that millisecond each time. Not changed here yet
+("Next", 2).
 
 Tests use `work\game-test` (`tools/test_game.py`): the data linked, its own settings,
 no saves, so the player's are never touched.
@@ -261,19 +267,39 @@ Started from Explorer, `tlj.exe` has a console of its own: it closes it, plays
 without `--run`, writes `build\tlj.log`, and shows a message box when the game
 ends with an error (`launcher`, `own_console` in host.c).
 
+## The Mac (2026-12-26)
+
+Built, and as far as the Windows build in what was tested: `docs/mac-port.md` has the
+results, what was found on the way and what is left. In short:
+
+- MFC42 is lifted as a sixth module (14,695 of the 29,860 functions). `run_lift.py`
+  also lifts blocks that lie more than 0x40000 from their function, which MFC42 has.
+  For the five game modules its output did not change. It works on the modules side
+  by side now; not run on Windows since.
+- `build.command` is the Mac's `build.ps1`. From one language's installer to the
+  application: 2.5 minutes, on a network drive. Nothing changed: 4 seconds. Checked by
+  script: both languages and Polish alone, from a folder and from an installer; an
+  application kept up to date and removed; refusals (the game is running, another
+  program has the name, no such game). `--install-missing` was not run.
+- Its programs were compared with this build's pictures, sound and logs, on the same
+  settings.
+
 ## Next
 
-1. Play it by hand in the new window: mouse, F9-F12, voices, a dialogue, save and
-   load, a longer session.
-2. Mac port: `docs/mac-port.md`. First step: MFC42 lifted, still on Windows.
+1. Play it by hand, on both systems: voices, a dialogue, save and load, a longer
+   session, and everything after the prologue.
+2. Windows: try what made the Mac faster (`docs/mac-port.md`, "For the Windows host").
+3. Load a save made on the Mac in the Windows build.
 
 ## Local toolkit fixes
 
-`pcrecomp/` is Dungeon Siege's copy with four changes:
+`pcrecomp/` is Dungeon Siege's copy with the changes below. All of them should go to
+the other projects and upstream.
+
+For Windows:
 
 - `runtime/native32/native32.c`, `cb_run`: the `[cb]` line is printed for a nested
   callback only with `native32_trace_callbacks`; a suspicious purge still always is.
-  Goes to the other projects and upstream.
 - the same file, `native32_name` and `add_name`: a hash instead of a walk.
 - the same file, `native_bridge`, and `eh32.c`: a C++ exception thrown inside native
   code reaches the guest's own catch, after the native callee's handlers declined it
@@ -282,3 +308,35 @@ ends with an error (`launcher`, `own_console` in host.c).
   back.
 - the same file, `native32_veh`: `PCRECOMP_FAULTTRACE` is read once, not at every
   callback.
+
+For the Mac, in the tools (all needed by MFC42; the game's modules come out the same):
+
+- `tools/lift/eh32.py`: a frame made by `_EH_prolog`, imported or linked in; a catch
+  block followed through its jumps to where it returns. Its self-test has both.
+- `tools/disasm/disasm32.py`, `eh_entries`: handler stubs that end in a short jump.
+- `runtime/recomp32/recomp_types.h`: `RECOMP_TAIL_CALL` stays a call in a function with
+  a landing pad (`_eh_pad`).
+
+For the Mac, in `runtime/win32hle/`:
+
+- `d3d.c`: `IDirect3D2` and `IDirect3DDevice2`; a software device beside the HAL, which
+  refuses surfaces in system memory; `TransformVertices`. New: `d3d_selftest.c`.
+- `ddraw.c`: the z-buffer's depth from DirectX 5's own field; system memory is noted.
+- `user32.c`: which window is active and which has the keyboard; accelerator tables;
+  double clicks; input is also read while only a WM_PAINT or a timer waits; a window
+  that comes up under a resting mouse is told; one with the game's own procedure is
+  painted again until that says it has painted. New: `focus_selftest.c`.
+- `gdidc.c`, `module.c`: `DrawTextA`, by GDI's measures; fonts by the names Windows
+  gives them; text in the code pages 1252 and 1250.
+- `kernel32_ext.c`: the `.ini` functions, as Windows does them. New:
+  `kernel32_ext_selftest.c`.
+- `kernel32_crt.c`: 16 MB stacks for threads (macOS gives 512 KB); priorities
+  remembered; `SuspendThread`; code page 1250.
+- `advapi32.c`: version resources, from the file itself (the menu shows the build).
+- `bink.c`: the struct of version 0.8, movies stored at half height, `BinkGetSummary`.
+- `host_lite.c`: a host can put its own function in the place of a lifted one that is
+  called through a pointer (`recomp_lookup_manual`); an exception can leave a callback
+  (`hle_mach_unwind`).
+- `screen.c`: the vivid color of `runtime/present`; F11 goes by the window itself, which
+  a Mac's green button can also put in full screen.
+- `dsound.c`: `HLE_DSRECORD`, for comparing with `--record`.

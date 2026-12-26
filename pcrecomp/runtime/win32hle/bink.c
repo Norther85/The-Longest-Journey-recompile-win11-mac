@@ -14,6 +14,14 @@
  * Bink's own (Width, Height, Frames, FrameNum, LastFrameNum, FrameRate,
  * FrameRateDiv, ...): games read them directly. Without HLE_WITH_FFMPEG,
  * BinkOpen fails, as with a movie that is not there.
+ *
+ * Bink 0.8 (hle_bink_version = 8; read in the code of 0.8i, the DLL The
+ * Longest Journey came with) differs in three things. Its struct has the size
+ * twice, so every field after Height is two places further on. A movie may be
+ * stored at half its height (the file's flag, or the game's when it opens it):
+ * "interlaced" doubles both heights and fills every second line of the game's
+ * buffer, "doubled" doubles the second height only and leaves the rest to the
+ * game. And BinkCopyToBuffer does not clip at the height it is given.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -25,6 +33,10 @@
 #include "win32hle.h"
 
 #define BINKFILEHANDLE 0x00800000u
+#define BINK2XH        0x10000000u                       /* half the height: doubled, */
+#define BINK2XHI       0x20000000u                       /* interlaced */
+
+int hle_bink_version;
 
 static const char *g_error = "";
 static void k_GetError(void) {                           /* a copy in guest memory, made once per message */
@@ -309,12 +321,11 @@ const win32hle_shim win32hle_bink[] = {
 #include <libavutil/imgutils.h>
 #include <libswresample/swresample.h>
 
-/* The guest-visible struct: Bink's leading fields, then ours, out of sight. */
+/* The guest-visible part is Bink's struct, written by publish(); the rest is
+ * ours, out of sight. */
 typedef struct {
-    uint32_t Width, Height, Frames, FrameNum, LastFrameNum, FrameRate, FrameRateDiv, ReadError, OpenFlags, BinkType,
-             Size, FrameSize, SndSize;
-    uint32_t pad[64];
-    /* ours */
+    uint32_t bink[80];
+    uint32_t Width, Height, ShowHeight, Frames, FrameNum, LastFrameNum, FrameRate, FrameRateDiv, OpenFlags, BinkType;
     int fd;
     int64_t base;                 /* where the movie starts in the file */
     AVFormatContext *fmt;
@@ -326,9 +337,18 @@ typedef struct {
     SwrContext *swr;
     int stream;                   /* the sound's mixer stream */
     int paused, have_frame, done;
-    uint32_t start_ms, paused_at;
+    uint32_t start_ms, paused_at, opened_ms, open_took, played;
     float volume;
 } bink_t;
+
+static void publish(bink_t *b) {
+    uint32_t *p = b->bink;
+    *p++ = b->Width, *p++ = b->Height;
+    if (hle_bink_version == 8) *p++ = b->Width, *p++ = b->ShowHeight;
+    *p++ = b->Frames, *p++ = b->FrameNum, *p++ = b->LastFrameNum, *p++ = b->FrameRate, *p++ = b->FrameRateDiv;
+    *p++ = 0;                                            /* ReadError */
+    *p++ = b->OpenFlags, *p++ = b->BinkType;
+}
 
 static int io_read(void *opaque, uint8_t *buf, int n) {
     bink_t *b = (bink_t *)opaque;
@@ -383,7 +403,7 @@ static int decode_frame(bink_t *b) {
 }
 
 static void k_Open(void) {                               /* (name or handle, flags) */
-    uint32_t flags = A32(1);
+    uint32_t flags = A32(1), t0 = hle_ticks_ms();
     bink_t *b = (bink_t *)hle_alloc(sizeof *b);          /* the guest reads its leading fields */
     b->stream = -1, b->volume = 1.0f, b->fd = -1;
     if (flags & BINKFILEHANDLE) {
@@ -436,7 +456,14 @@ static void k_Open(void) {                               /* (name or handle, fla
     b->FrameRate = (uint32_t)v->avg_frame_rate.num, b->FrameRateDiv = (uint32_t)(v->avg_frame_rate.den ? v->avg_frame_rate.den : 1);
     if (!b->FrameRate) b->FrameRate = 15, b->FrameRateDiv = 1;
     b->FrameNum = 1, b->LastFrameNum = 0;
-    b->start_ms = hle_ticks_ms();
+    if (hle_bink_version == 8) {
+        if (v->codecpar->extradata_size >= 4) memcpy(&b->BinkType, v->codecpar->extradata, 4);   /* the file's flags */
+        if (!(flags & (BINK2XH | BINK2XHI))) b->OpenFlags |= b->BinkType & (BINK2XH | BINK2XHI);
+        if (b->OpenFlags & BINK2XHI) b->Height *= 2;
+        b->ShowHeight = b->OpenFlags & BINK2XH ? 2 * b->Height : b->Height;
+    }
+    publish(b);
+    b->start_ms = b->opened_ms = hle_ticks_ms(), b->open_took = b->opened_ms - t0;
     fprintf(stderr, "[bink] %ux%u, %u frames at %u/%u fps%s\n", b->Width, b->Height, b->Frames, b->FrameRate,
             b->FrameRateDiv, b->stream >= 0 ? ", with sound" : "");
     RETP(b, 2);
@@ -446,12 +473,32 @@ static void k_Close(void) { if (A32(0)) close_bink((bink_t *)APTR(0)); RETV(1); 
 static void k_DoFrame(void) {                            /* decode the current frame */
     bink_t *b = (bink_t *)APTR(0);
     b->have_frame = decode_frame(b);
+    b->played++;
     b->LastFrameNum = b->FrameNum;
+    publish(b);
     RET(0, 1);
+}
+/* BinkGetSummary(bink, &BINKSUMMARY), 31 fields: how the playing went. A game
+ * may judge the computer by it (The Longest Journey picks low-resolution
+ * movies when a tenth of a movie's frames, blits or sounds were skipped);
+ * this player skips nothing. */
+static void k_GetSummary(void) {
+    bink_t *b = (bink_t *)APTR(0);
+    uint32_t *s = (uint32_t *)APTR(1);
+    if (b && s) {
+        memset(s, 0, 31 * 4);
+        s[0] = b->Width, s[1] = b->Height;
+        s[2] = hle_ticks_ms() - b->opened_ms;            /* TotalTime */
+        s[3] = s[5] = b->FrameRate, s[4] = s[6] = b->FrameRateDiv;
+        s[7] = b->open_took;
+        s[8] = b->Frames, s[9] = b->played;              /* then SkippedFrames, SkippedBlits, SoundSkips: 0 */
+    }
+    RETV(2);
 }
 static void k_NextFrame(void) {
     bink_t *b = (bink_t *)APTR(0);
     if (b->FrameNum < b->Frames) b->FrameNum++;
+    publish(b);
     RETV(1);
 }
 /* BinkWait: nonzero while it is not yet time for the next frame. */
@@ -484,6 +531,7 @@ static void k_Goto(void) {                               /* (bink, frame, flags)
     avcodec_flush_buffers(b->vdec);
     b->done = 0, b->FrameNum = 1;
     while (b->FrameNum < to && decode_frame(b)) b->FrameNum++;
+    publish(b);
     b->start_ms = hle_ticks_ms() - (uint32_t)((uint64_t)(b->FrameNum - 1) * 1000u * b->FrameRateDiv / b->FrameRate);
     RETV(3);
 }
@@ -497,6 +545,10 @@ static void k_CopyToBuffer(void) {
     AVFrame *f = b->frame;
     if (!b->have_frame || !dst || f->format != AV_PIX_FMT_YUV420P) RET(0, 7);
     int w = f->width, h = f->height;
+    if (hle_bink_version == 8) {
+        if ((b->OpenFlags | A32(6)) & BINK2XHI) pitch *= 2;
+        dh = dy + h;
+    }
     for (int y = 0; y < h && dy + y < dh; y++) {
         const uint8_t *Y = f->data[0] + y * f->linesize[0], *U = f->data[1] + (y / 2) * f->linesize[1], *V = f->data[2] + (y / 2) * f->linesize[2];
         uint8_t *row = dst + (size_t)(dy + y) * (size_t)pitch;
@@ -573,7 +625,7 @@ const win32hle_shim win32hle_bink[] = {
     { "_BinkBufferOpen@16", k_BufferOpen }, { "_BinkBufferClose@4", k_BufferClose },
     { "_BinkBufferLock@4", k_BufferLock }, { "_BinkBufferUnlock@4", k_BufferUnlock },
     { "_BinkBufferSetOffset@12", k_BufferSetOffset }, { "_BinkBufferBlit@12", k_BufferBlit },
-    { "_BinkGetRects@8", k_GetRects }, { "_BinkSetIOSize@4", k_SetIOSize },
+    { "_BinkGetRects@8", k_GetRects }, { "_BinkSetIOSize@4", k_SetIOSize }, { "_BinkGetSummary@8", k_GetSummary },
     { "_BinkOpen@8", k_Open }, { "_BinkClose@4", k_Close }, { "_BinkDoFrame@4", k_DoFrame },
     { "_BinkNextFrame@4", k_NextFrame }, { "_BinkWait@4", k_Wait }, { "_BinkCopyToBuffer@28", k_CopyToBuffer },
     { "_BinkGoto@12", k_Goto }, { "_BinkPause@8", k_Pause }, { "_BinkSetVolume@8", k_SetVolume },
