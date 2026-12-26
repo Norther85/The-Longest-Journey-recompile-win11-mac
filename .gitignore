@@ -1,0 +1,43 @@
+# Never commit the game or anything made from it (see CLAUDE.md).
+cd/
+extract/
+tlj-recomp/game
+tlj-recomp/game-pl
+tlj-recomp/work/
+tlj-recomp/src/recomp/gen/
+tlj-recomp/src/recomp/gen-pl/
+tlj-recomp/build/
+tlj-recomp/build-*/
+# Game files by type, wherever they end up
+*.exe
+*.EXE
+*.dll
+*.DLL
+*.bin
+*.xarc
+*.bbb
+*.sss
+*.ovs
+*.isn
+*.xmg
+*.cir
+*.ani
+*.tm
+*.img
+# Build output, logs, captures
+*.bmp
+*.tga
+*.ico
+*.log
+*.obj
+*.pdb
+*.zip
+*.pdf
+*.reg
+*.stamp
+.vs/
+.vscode/
+__pycache__/
+*.pyc
+Thumbs.db
+.DS_Store

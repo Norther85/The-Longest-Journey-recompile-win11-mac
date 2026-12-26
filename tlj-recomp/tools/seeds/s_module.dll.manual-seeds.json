@@ -1,0 +1,72 @@
+[
+ {
+  "address": 273696784,
+  "address_hex": "0x10504810",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273697552,
+  "address_hex": "0x10504B10",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273697728,
+  "address_hex": "0x10504BC0",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273713904,
+  "address_hex": "0x10508AF0",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273714048,
+  "address_hex": "0x10508B80",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273714240,
+  "address_hex": "0x10508C40",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273714384,
+  "address_hex": "0x10508CD0",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273714688,
+  "address_hex": "0x10508E00",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273714800,
+  "address_hex": "0x10508E70",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273715680,
+  "address_hex": "0x105091E0",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273716784,
+  "address_hex": "0x10509630",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273759264,
+  "address_hex": "0x10513C20",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273760912,
+  "address_hex": "0x10514290",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ },
+ {
+  "address": 273760960,
+  "address_hex": "0x105142C0",
+  "note": "found by Ghidra 12.2; nothing refers to it"
+ }
+]

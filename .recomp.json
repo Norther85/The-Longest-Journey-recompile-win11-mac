@@ -1,0 +1,23 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "The Longest Journey",
+  "wikidata": "Q918194",
+  "system": "PC (Windows)",
+  "type": "recomp",
+  "original": {
+    "revision": "GOG build 142 (24607)",
+    "serial": "1207658794",
+    "sha1": "241275633ed1112b8470d30c8533e466f6867c8c",
+    "files": [
+      { "name": "DX_Module.dll", "sha1": "40f896467a7215e998924883b12953d037d7156a" },
+      { "name": "w_module.dll", "sha1": "5046833092e732a34af0d35d6bd2778d63717ea8" },
+      { "name": "s_module.dll", "sha1": "c23d65e059cea080cce7b88f2916f24da5ce214c" },
+      { "name": "l_module.dll", "sha1": "0fe0f22ca9ecdb5b21213e9de147d8c61f7268bd" }
+    ]
+  },
+  "status": "exploring",
+  "toolchain": "Pcrecomp",
+  "approach": "Static x86-to-C recompilation of game.exe and its four engine DLLs",
+  "maintainers": [{ "name": "Norther85", "link": "https://github.com/Norther85" }],
+  "notes": "All five modules recompile to C with 0 lift errors. The Windows host builds and connects every import; the game starts and reaches the first scene of the prologue, where saving and loading work. Played by hand for a few minutes. The Polish release builds too. Windows 11 first, then macOS on Apple Silicon."
+}
