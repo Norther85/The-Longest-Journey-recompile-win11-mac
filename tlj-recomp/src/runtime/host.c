@@ -233,28 +233,74 @@ static void shim_DirectSoundCreate(void) {
 }
 
 static void shim_WaitForSingleObject(void);
+static void shim_Sleep(void);
 static const native32_shim_t g_shims[] = {
     { "DSOUND.dll#1", shim_DirectSoundCreate },
     { "ClipCursor", shim_ClipCursor },
     { "SetCursorPos", shim_SetCursorPos },
     { "MessageBoxA", shim_MessageBoxA },
     { "WaitForSingleObject", shim_WaitForSingleObject },
+    { "Sleep", shim_Sleep },
     { "OutputDebugStringA", shim_OutputDebugStringA },
 };
 
 recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
 
-/* While a location loads, game.exe asks it "still loading?" in a bare loop
- * (0x0041C6A0, the call through vtable slot 0x3C, which is w_module's thunk
- * 0x10403297). One guest thread runs at a time here, so the loop took the
- * machine from the threads that load. A "yes" now waits a millisecond with the
- * machine given up. */
+/* The game stops a voice, then asks it "still playing?" in a bare loop until it
+ * is silent (0x0041C6A0, through vtable slot 0x3C: w_module's thunk 0x10403297,
+ * which is S_Module's VoiceWrapper_t::IsPlaying). One guest thread runs at a
+ * time here, so the loop took the machine from the threads that were to stop it.
+ * The same voice asked about again at once now waits a millisecond, with the
+ * machine given up. Only then: a scene asks about each of its sounds twice in
+ * every frame, and a millisecond for each of those cost it most of its frames,
+ * and kept the loaders below from ever resting. (The Mac's host found this.) */
 void sub_10403297(void);
 static HANDLE g_never;
-static volatile DWORD g_loading_at;
-static void still_loading(void) {
+static volatile DWORD g_waited_at;       /* when the game last waited for its other threads */
+static LONGLONG clock_us(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER t;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return t.QuadPart / f.QuadPart * 1000000 + t.QuadPart % f.QuadPart * 1000000 / f.QuadPart;
+}
+static void still_playing(void) {
+    static uint32_t voice;
+    static LONGLONG asked;
+    static int again;
+    uint32_t v = g_ecx;
     sub_10403297();
-    if (g_eax) { g_loading_at = GetTickCount(); native32_wait(g_never, 1); }
+    if (!g_eax) return;
+    again = v == voice && clock_us() - asked < 200 ? again + 1 : 0;
+    if (again >= 4) { g_waited_at = GetTickCount(); native32_wait(g_never, 1); }
+    voice = v, asked = clock_us();
+}
+/* The game's idle work (OnIdle, 0x0040D3A0, in the vtable as the thunk
+ * 0x00401A82) draws a picture when half a step of the game's time has passed, and
+ * until then only looks at the clock, 30,000 times a second. MFC42 calls it for as
+ * long as no message waits, so with the mouse still the message hook below never
+ * ran and a finished picture was shown only when the last was 50 ms old: 19 of the
+ * 60 a second the game drew. Now each is shown here, once it is complete, and a
+ * look that drew nothing is followed by a rest with the machine given up. */
+void sub_00401A82(void);
+static void idle(void) {
+    LONGLONG from = clock_us();
+    sub_00401A82();
+    if (g_classic) return;
+    uint32_t more = g_eax;
+    LONGLONG took = clock_us() - from;
+    native32_dd_flush();
+    if (took < 200) native32_wait(g_never, 1);
+    g_eax = more;
+}
+/* The game sleeps in two places only, both waiting for a file from the loaders
+ * (w_module 0x1041451E, a saved game or a location's archive; l_module
+ * 0x10603A42): they hurry then. Resting at every look, they take seconds over a
+ * saved game. */
+static void shim_Sleep(void) {
+    g_waited_at = GetTickCount();
+    native32_wait(g_never, ARG(0));
+    g_esp += 4 + 1 * 4;
 }
 
 /* Two loader threads (w_module 0x104131CB, l_module 0x10603FBB) ask "stop?"
@@ -264,13 +310,13 @@ static void still_loading(void) {
  * knows no priorities: they took turns from the thread that draws, and a scene
  * fell from 20 frames a second to 6 whenever April walked. So a low-priority
  * thread's look waits up to a millisecond with the machine given up, except
- * while a location loads, when the loaders are what everyone waits for. */
+ * while the game waits for something, when the loaders are what it waits for. */
 void mach_enter(void);
 void mach_leave(void);
 static void shim_WaitForSingleObject(void) {
     HANDLE h = (HANDLE)(uintptr_t)ARG(0);
     DWORD ms = ARG(1), rc, err;
-    if (!ms && GetThreadPriority(GetCurrentThread()) < THREAD_PRIORITY_NORMAL && GetTickCount() - g_loading_at > 100)
+    if (!ms && GetThreadPriority(GetCurrentThread()) < THREAD_PRIORITY_NORMAL && GetTickCount() - g_waited_at > 100)
         rc = native32_wait(h, 1), err = GetLastError();
     else {                               /* as native_bridge does it */
         mach_leave();
@@ -1117,7 +1163,8 @@ static DWORD game_main(void) {
         SetWindowsHookExA(WH_GETMESSAGE, on_message, NULL, GetCurrentThreadId());
     }
     g_never = CreateEventA(NULL, TRUE, FALSE, NULL);
-    native32_replace(0x10403297u, still_loading);
+    native32_replace(0x10403297u, still_playing);
+    native32_replace(0x00401A82u, idle);
     int missing = native32_modules_bind(g_shims, (int)(sizeof g_shims / sizeof g_shims[0]));
     printf("  binder: %d unresolved\n", missing);
     int bad = 0;
@@ -1286,7 +1333,7 @@ int main(int argc, char** argv) {
         printf("window: %s scaling, %s color, %s\n", present_scale_name(g_present.scale),
                g_present.look ? "vivid" : "natural", g_present.fullscreen ? "fullscreen" : "windowed");
     }
-        timeBeginPeriod(1);              /* the loaders' and still_loading's 1 ms waits are 1 ms, not 15 */
+        timeBeginPeriod(1);              /* the loaders' and still_playing's 1 ms waits are 1 ms, not 15 */
     HANDLE t = CreateThread(NULL, 64u << 20, game_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!t) { fprintf(stderr, "cannot start the game thread (%lu)\n", GetLastError()); return 1; }
     DWORD code = 1;

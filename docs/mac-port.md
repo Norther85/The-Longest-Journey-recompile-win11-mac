@@ -23,7 +23,7 @@ pictures, sound and logs; "by hand" means the user.
 | Window | F9, F11, F12, the menu (Cmd+comma, F10, the menu bar), full screen, mouse | script; by hand |
 | Yes/no boxes (load, overwrite, quit) | the pointer is in them, both buttons work, in both languages | script; by hand |
 | Language switch | English to Polish and back, each with its own saves | script |
-| Speed | 60 pictures a second in the first scene (Windows build: 16 to 21), 12% of one core, 125 MB | script |
+| Speed | 60 pictures a second in the first scene (Windows build then: 16 to 21), 12% of one core, 125 MB | script |
 | Loading a save | 1.0 s | script |
 
 ## How it is made
@@ -130,10 +130,9 @@ In the order they came up. Addresses are ours (rebased).
   screen. While macOS runs a menu or a question of its own, the game stands still but
   its sound threads must not (`mac_away`), or its last second plays again and again.
 
-**For the Windows host**: a save takes 10 to 15 s to load there, and its scenes run
-at 16 to 21 pictures a second. It has the same three places, so the changes for
-loading, voices and idle work (`h_Sleep`, `still_playing` and `idle` in
-`src/posix/host.c`) may help it as much. Not tried there.
+**For the Windows host**: done on 2026-12-27, all but the rest in `BinkWait`. Loading
+took 10 s there and now takes under 2. The pictures had one more cause of their own
+(`plan.md`, "19 pictures a second, now 66").
 
 ## Different from the Windows build
 

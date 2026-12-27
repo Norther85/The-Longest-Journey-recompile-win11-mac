@@ -185,7 +185,7 @@ has played it or listened to it yet.
   frames per second 6-9 while walking before, 17-20 after. Sound recorded: clean,
   no long waits when loading. Checked by script; not yet by the user.
   The per-second counts of builds before this are of "seconds" about 1.2 s long:
-  the counting thread was starved too. The scenes' real rate is 16 to 21.
+  the counting thread was starved too. The scenes' real rate is 16 to 21 (later 66, below).
   Still costly: each callback from Windows or MFC42 is an exception.
 - First save crashed (the user, by hand: "an unnamed file was not found", then a
   fault in sub_004133C0). Before writing a slot the game deletes its old picture
@@ -214,8 +214,31 @@ Waits over 0.5 s are logged as `[present] no new picture`.
 
 Corrected later, on the Mac: the thunk is S_Module's `VoiceWrapper_t::IsPlaying`.
 The loop waits for a voice it has just stopped; a scene also asks it about every
-sound, twice a picture, and pays that millisecond each time. Not changed here yet
-("Next", 2).
+sound, twice a picture, and pays that millisecond each time. Changed here too, see
+the next section.
+
+### 19 pictures a second, now 66 (2026-12-27)
+
+The scenes ran at 16 to 21 pictures a second here and at 60 on the Mac. The game was
+never slow. It draws a picture every half step of its clock, from `OnIdle`
+(0x0040D3A0), and `native32_dd_flush` showed it only when a Windows message came
+(`on_message`) or when the last one shown was 50 ms old. With the mouse still no
+message comes, so most pictures were drawn and never shown.
+
+- `idle` in host.c stands in for the thunk 0x00401A82: it shows each picture when it
+  is complete, and rests 1 ms after a look that drew nothing. MFC42 called it 30,000
+  times a second, and each call from native code is a fault caught and answered.
+- `still_playing` replaces `still_loading`: only the same voice asked about again at
+  once waits. The old one kept the loaders from ever resting in a scene.
+- `shim_Sleep`: the loaders hurry while the game sleeps, waiting for them.
+
+Measured by script in the first scene, English: 19 pictures a second before, 66 after;
+the processor 267% of a core before, 18% after; a saved game loads in under 2 s, 10
+before. April's walk is the same at every moment compared (1, 2 and 4 s after the
+click). Tried and wrong: that locks calling back into the game cost the time. A count
+of the callbacks showed the idle loop instead.
+
+The user then played the Polish version by hand for about three minutes: smooth.
 
 Tests use `work\game-test` (`tools/test_game.py`): the data linked, its own settings,
 no saves, so the player's are never touched.
@@ -288,8 +311,7 @@ results, what was found on the way and what is left. In short:
 
 1. Play it by hand, on both systems: voices, a dialogue, save and load, a longer
    session, and everything after the prologue.
-2. Windows: try what made the Mac faster (`docs/mac-port.md`, "For the Windows host").
-3. Load a save made on the Mac in the Windows build.
+2. Load a save made on the Mac in the Windows build.
 
 ## Local toolkit fixes
 

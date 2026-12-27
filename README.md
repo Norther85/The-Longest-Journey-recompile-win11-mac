@@ -34,9 +34,9 @@ English and in Polish.
 |---|---|---|
 | Recompiled to C | English 15,165 functions, Polish 15,168; **0 lift errors**; every function Ghidra finds is there | the same and Microsoft's MFC42, which a Mac does not have: 29,860 and 29,863; **0 lift errors** |
 | Runs | launcher, logo movie, main menu, new game and the first playable scene. The rest of the game is **not tested** | the same, and the scene next to it. The rest is **not tested** |
-| Played by hand | for a few minutes: walking, sound and saving in English, the switch to Polish and saving there | for a few minutes in English: sound, settings, saving, loading |
+| Played by hand | for a few minutes: walking, sound and saving in English, the switch to Polish and saving there; Polish again at the present speed | for a few minutes in English: sound, settings, saving, loading |
 | Checked by script only | loading a save, in both languages | loading a save, also one made on Windows; Polish; the switch between the languages |
-| Speed | 16 to 21 frames a second in the first scenes; not yet measured against the original | 60 frames a second there, on an M4 |
+| Speed | 66 frames a second in the first scene | 60 frames a second there, on an M4 |
 | Picture | scaled to the window, fullscreen, shaders and color | the same |
 
 Known problem on Windows: if another program changes the screen's resolution while
