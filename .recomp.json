@@ -15,7 +15,7 @@
       { "name": "l_module.dll", "sha1": "0fe0f22ca9ecdb5b21213e9de147d8c61f7268bd" }
     ]
   },
-  "status": "exploring",
+  "status": "in-progress",
   "toolchain": "Pcrecomp",
   "approach": "Static x86-to-C recompilation of game.exe and its four engine DLLs",
   "maintainers": [{ "name": "Norther85", "link": "https://github.com/Norther85" }],
